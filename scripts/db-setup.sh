@@ -75,8 +75,14 @@ if [ "$MIGRATE_URL" != "$DATABASE_URL" ]; then
   echo "  credentials are identical. App + seed keep your original URL."
 fi
 
-echo "  [1/3] generating the Prisma client…"
-npx prisma generate || exit 1
+if [ "${CANVIX_SKIP_GENERATE:-}" = "1" ]; then
+  # Nix package (flake.nix): the client is generated at build time and
+  # the install tree is read-only.
+  echo "  [1/3] Prisma client prebuilt — skipping generate"
+else
+  echo "  [1/3] generating the Prisma client…"
+  npx prisma generate || exit 1
+fi
 
 echo "  [2/3] applying migrations…"
 if DATABASE_URL="$MIGRATE_URL" npx prisma migrate deploy; then
