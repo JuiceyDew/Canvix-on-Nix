@@ -34,8 +34,9 @@
     {
       packages = forAllSystems (pkgs: rec {
         canvix = pkgs.callPackage ./nix/package.nix { inherit src; };
-        default = canvix;
         db-setup = canvix.dbsetup;
+        all-in-one = pkgs.callPackage ./nix/all-in-one.nix { inherit canvix; };
+        default = all-in-one;
       });
 
       apps = forAllSystems (
@@ -46,13 +47,31 @@
         {
           default = {
             type = "app";
+            program = lib.getExe p.all-in-one;
+            meta.description = "Run Canvix with a private PostgreSQL (or DATABASE_URL), migrated and seeded";
+          };
+          server = {
+            type = "app";
             program = lib.getExe p.canvix;
-            meta.description = "Run the Canvix production server (PORT, HOSTNAME, DATABASE_URL from env)";
+            meta.description = "Run only the Canvix production server (PORT, HOSTNAME, DATABASE_URL from env)";
           };
           db-setup = {
             type = "app";
             program = "${p.db-setup}/bin/canvix-db-setup";
             meta.description = "Apply Canvix database migrations and seed the template library";
+          };
+        }
+      );
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          p = self.packages.${pkgs.stdenv.hostPlatform.system};
+        in
+        {
+          e2e = pkgs.callPackage ./nix/e2e.nix {
+            inherit (p) canvix;
+            canvix-all-in-one = p.all-in-one;
           };
         }
       );
