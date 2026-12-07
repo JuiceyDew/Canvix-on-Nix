@@ -42,6 +42,12 @@ export type RateLimitBucket =
   | 'media:init'
   | 'plugins:install'
   | 'plugins:serve'
+  | 'stockvideo:search'
+  | 'stockphoto:search'
+  | 'stocksound:search'
+  | 'icons:search'
+  | 'templates:fill'
+  | 'keys:create'
 
 export interface RateLimitConfig {
   /** window length in milliseconds */
@@ -74,6 +80,30 @@ export const RATE_LIMITS: Record<RateLimitBucket, RateLimitConfig> = {
   // one panel mount loads ~5–10 assets; 600/min covers a session
   // of panel open/close without inviting scrape-the-DB abuse
   'plugins:serve': { windowMs: 60_000, max: 600 },
+  // v0.15 (R6): stock-video search spends PROVIDER quota on every
+  // call — 20/min per IP is beyond any typing session (the panel
+  // debounces at 600 ms and caches server-side for 24 h) while
+  // stopping scripted drain of the self-hoster's key
+  'stockvideo:search': { windowMs: 60_000, max: 20 },
+  // v0.16.4 (A4): stock-photo search spends the same PROVIDER quota
+  // — one shared bucket shape with the video rail (the panel also
+  // debounces at 600 ms and caches server-side for 24 h)
+  'stockphoto:search': { windowMs: 60_000, max: 20 },
+  // Sound wave: stock-sound search spends the same PROVIDER quota
+  // (Freesound key) — the Audio panel debounces at 600 ms and caches
+  // server-side for 24 h, same bucket shape as the photo/video rails
+  'stocksound:search': { windowMs: 60_000, max: 20 },
+  // v0.17 (Wave 2): iconify search/svg proxy — free public API, no key,
+  // but every hit is outbound traffic from the Worker; the panel debounces
+  // at 500 ms and caches, so 30/min per IP is generous for humans
+  'icons:search': { windowMs: 60_000, max: 30 },
+  // v0.17 (Wave 2): template fill renders documents (CPU) and may create
+  // designs in persist mode — 30/min per IP covers CSV batches (≤ 100
+  // rows each) while blocking bulk-abuse
+  'templates:fill': { windowMs: 60_000, max: 30 },
+  // v0.24 (Wave 6): API-key creation is credential creation — 10 per
+  // hour per IP is generous for a human and hostile to enumeration
+  'keys:create': { windowMs: 3_600_000, max: 10 },
 }
 
 export function rateLimitsDisabled(): boolean {

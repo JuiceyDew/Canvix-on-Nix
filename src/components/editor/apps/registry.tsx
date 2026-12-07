@@ -1,6 +1,6 @@
 'use client'
 
-import { BarChart3, QrCode, Smile, Shapes, Palette, Type, Wand2, ImageIcon, Bot } from 'lucide-react'
+import { BarChart3, QrCode, Smile, Shapes, Palette, Type, ImageIcon, Bot } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
 /** ── Canvix app registry ─────────────────────────────────────
@@ -27,24 +27,31 @@ export interface AppPanelProps {
 import { ChartsApp } from './ChartsApp'
 import { QRApp } from './QRApp'
 import { IconsApp } from './IconsApp'
+import { IllustrationsApp } from './IllustrationsApp'
 import { PaletteApp } from './PaletteApp'
 import { LoremApp } from './LoremApp'
 import { StickersApp } from './StickersApp'
-import { MagicWriteApp } from './MagicWriteApp'
-import { AIImageApp } from './AIImageApp'
 import { AssistantApp } from './AssistantApp'
 
 export const CANVIX_APPS: CanvixApp[] = [
-  // AI apps first (canva 2026: “Canva AI” is the flagship surface)
-  { id: 'assistant', name: 'Canvix AI', desc: 'Chat copilot — copy, palettes, images, translate', icon: Bot, color: '#7630D7', content: AssistantApp },
-  { id: 'magic-write', name: 'Magic Write', desc: 'AI copy — headlines, taglines & captions', icon: Wand2, color: '#9B6BFF', content: MagicWriteApp },
-  { id: 'ai-image', name: 'AI image generator', desc: 'Turn a prompt into a design-ready image', icon: ImageIcon, color: '#02C0CC', content: AIImageApp },
+  // v0.32.6 · ONE agent, ZERO selectors. The v0.32.1 "unified" app
+  // kept five tabs (Chat / Generate / Write / Image / Theme) and the
+  // chat tab still carried seven mode chips (Auto/Create/Edit/
+  // Review/Improve/Explain/Plan) — three nested agent surfaces. The
+  // review that mattered: "no need for this chat, generate, write
+  // and all that — keep one that does all by himself."
+  // AssistantApp is that one agent: it classifies every message
+  // itself and runs the whole pipeline autonomously — map the
+  // canvas (occupancy), plan the geometry into the free space,
+  // build, check and fix overlap, verify against the brief, stop.
+  { id: 'ai', name: 'Canvix AI', desc: 'One agent — describe what you want; it maps, plans, builds, checks and verifies by itself', icon: Bot, color: '#7630D7', content: AssistantApp },
   { id: 'charts', name: 'Charts', desc: 'Bar, line & donut charts as editable shapes', icon: BarChart3, color: '#7630D7', content: ChartsApp },
   { id: 'qr', name: 'QR generator', desc: 'Turn any link or text into a QR code', icon: QrCode, color: '#3B82F6', content: QRApp },
-  { id: 'icons', name: 'Icons', desc: 'Line & solid icon shapes for any design', icon: Shapes, color: '#02C0CC', content: IconsApp },
+  { id: 'icons', name: 'Icons', desc: '562 offline icons + the Iconify universe online', icon: Shapes, color: '#02C0CC', content: IconsApp },
+  { id: 'illustrations', name: 'Illustrations', desc: 'Original flat-art pieces in six packs', icon: ImageIcon, color: '#34C77B', content: IllustrationsApp },
   { id: 'palette', name: 'Colour palette', desc: 'Generate harmonious palettes on canvas', icon: Palette, color: '#FF5C8A', content: PaletteApp },
   { id: 'lorem', name: 'Placeholder text', desc: 'Lorem ipsum & real-feel filler copy', icon: Type, color: '#FFD166', content: LoremApp },
-  { id: 'stickers', name: 'Stickers', desc: 'Emoji stickers & reactions', icon: Smile, color: '#F97316', content: StickersApp },
+  { id: 'stickers', name: 'Stickers', desc: '160+ stickers — 11 vector packs + emoji', icon: Smile, color: '#F97316', content: StickersApp },
 ]
 
 /** shared small header shown inside an open app */

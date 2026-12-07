@@ -14,6 +14,7 @@
 
 import type {
   AnyElement,
+  ChartElement,
   EmbedElement,
   FrameElement,
   GradientFill,
@@ -25,12 +26,20 @@ import type {
   StickerElement,
   TableElement,
   TextElement,
+  TextSpan,
   GroupElement,
 } from '@/lib/types'
 import { svgImageFilterParts } from '@/lib/image-filters'
+import { chartPrimitives } from '@/lib/chart-geometry'
+import { approxTextWidth } from '@/lib/text-width'
 import { arcForCurve, embedLayout, frameClipPathD, hostOf, tableGeometry, youtubeThumbUrl } from '@/lib/v06-geometry'
+import { layoutRichLines, normalizeSpans } from '@/lib/rich-text'
 import type { PluginElement } from '@/lib/types'
 import { getRenderEntry, renderKey } from '@/lib/plugins/renderer-cache'
+import { isMaskShape, maskPolygon, polygonPoints as shapePolygonPoints, starPointsEx, ptsToSvg, scalePts, stretchPts } from '@/lib/shapes'
+import { fitFontSize } from '@/lib/text-fit'
+import { layoutListLines } from '@/lib/list-text'
+import { pageSize } from '@/lib/editor-utils'
 
 // ── escaping ─────────────────────────────────────────────────
 
@@ -179,12 +188,45 @@ function measureText(text: string, fontFamily: string, fontSize: number, bold: b
       const canvas = document.createElement('canvas')
       measureCtx = canvas.getContext('2d')
     }
-    if (!measureCtx) return text.length * fontSize * 0.55
+    // v0.31.2 (issue #88, rough edge 3): the font-less fallback is
+    // script-aware — Latin keeps the historical 0.55 × fontSize
+    // average, Hangul/CJK get their real advances, so SSR-wrapped
+    // Korean text no longer overflows its box
+    if (!measureCtx) return approxTextWidth(text, fontSize)
     measureCtx.font = `${bold ? '700' : '400'} ${fontSize}px ${fontFamily}`
     return measureCtx.measureText(text).width
   } catch {
-    return text.length * fontSize * 0.55
+    return approxTextWidth(text, fontSize)
   }
+}
+
+/** v0.18 (Wave 3): the svg-side measure for auto-fit + list layout —
+ *  adapts measureText to the shared signatures (letterSpacing/italic
+ *  are approximated away; both are rare on list/autofit text). */
+function svgMeasure(text: string, style: { fontFamily: string; bold: boolean; italic: boolean; letterSpacing: number; fontSize: number }): number {
+  const w = measureText(text, style.fontFamily, style.fontSize, style.bold)
+  return w + (style.letterSpacing ? style.letterSpacing * text.length : 0)
+}
+
+/** v0.18 (Wave 3): the svg-side effective font size — must match
+ *  element-node's effectiveFontSize() (both derive from fitFontSize).
+ *  letterSpacing is folded into the measure so the binary search sees
+ *  the same widths the canvas measure does. */
+function svgEffectiveFontSize(t: TextElement): number {
+  if (!t.autoFit) return t.fontSize
+  return fitFontSize(
+    {
+      text: t.uppercase ? t.text.toUpperCase() : t.text,
+      fontFamily: t.fontFamily,
+      bold: t.bold,
+      italic: t.italic,
+      letterSpacing: t.letterSpacing,
+      lineHeight: t.lineHeight,
+      fontSize: t.fontSize,
+    },
+    { width: t.width, height: t.height },
+    svgMeasure
+  )
 }
 
 // ── element serializers ──────────────────────────────────────
@@ -221,17 +263,6 @@ function shadowAttrs(el: { shadow?: { enabled: boolean; color: string; blur: num
   </filter>`
   )
   return ` filter="url(#${id})"`
-}
-
-function starPoints(cx: number, cy: number, outer: number, inner: number): string {
-  const pts: string[] = []
-  for (let i = 0; i < 5; i++) {
-    const outerAngle = (Math.PI / 2) * -1 + (i * 2 * Math.PI) / 5
-    const innerAngle = outerAngle + Math.PI / 5
-    pts.push(`${(cx + outer * Math.cos(outerAngle)).toFixed(2)},${(cy + outer * Math.sin(outerAngle)).toFixed(2)}`)
-    pts.push(`${(cx + inner * Math.cos(innerAngle)).toFixed(2)},${(cy + inner * Math.sin(innerAngle)).toFixed(2)}`)
-  }
-  return pts.join(' ')
 }
 
 // ── v0.13 (P4): plugin element embedding ────────────────────
@@ -274,6 +305,43 @@ function pluginPlaceholderSvg(el: PluginElement, rotate: string): string {
   </g>`
 }
 
+// v0.15 (R1): rich text — per-run tspans at the shared layout's exact
+// positions. The measure adapter wraps this serializer's own
+// measureText (adding letterSpacing per character) so SVG output stays
+// consistent with the editor's canvas metrics to the pixel.
+function richTextSvg(t: TextElement, spans: TextSpan[], ctx: SvgContext): string {
+  const runs = layoutRichLines(t, spans, (text, style) => measureText(text, t.fontFamily, t.fontSize, style.bold) + style.letterSpacing * text.length)
+  const gradientFill = t.fillGradient ? gradientRefFor(t, ctx) : null
+  const sharedAttrs = [
+    `font-family="${esc(t.fontFamily)}"`,
+    `font-size="${t.fontSize}"`,
+    t.letterSpacing ? `letter-spacing="${t.letterSpacing}"` : '',
+    opacityAttr(t),
+    shadowAttrs(t, ctx),
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const transform = t.rotation ? ` transform="rotate(${t.rotation} ${t.x} ${t.y})"` : ''
+  const tspans = runs
+    .map((r) => {
+      const decor = [r.style.underline ? 'underline' : '', r.style.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+      const fill = gradientFill && r.style.color === t.fill ? gradientFill : esc(r.style.color)
+      const attrs = [
+        `x="${(t.x + r.x).toFixed(2)}"`,
+        `y="${(t.y + r.y + t.fontSize * 0.8).toFixed(2)}"`,
+        `font-weight="${r.style.bold ? 700 : 400}"`,
+        `font-style="${r.style.italic ? 'italic' : 'normal'}"`,
+        decor ? `text-decoration="${decor}"` : '',
+        `fill="${fill}"`,
+      ]
+        .filter(Boolean)
+        .join(' ')
+      return `<tspan ${attrs}>${esc(r.text)}</tspan>`
+    })
+    .join('')
+  return `  <text ${sharedAttrs}${transform} xml:space="preserve">${tspans}</text>`
+}
+
 function serializeElement(el: AnyElement, ctx: SvgContext): string {
   if (!el.visible) return ''
   const transformBase = rotationTransform(el)
@@ -282,6 +350,71 @@ function serializeElement(el: AnyElement, ctx: SvgContext): string {
     case 'text': {
       const t = el as TextElement
       const rendered = t.uppercase ? t.text.toUpperCase() : t.text
+
+      // v0.18 (Wave 3): list text — the shared layout (lib/list-text.ts)
+      // positions marker + line tspans; flat path, single style (like
+      // curved text — rich spans keep their own renderer)
+      if (t.listStyle && t.listStyle !== 'none' && (t.curve ?? 0) === 0 && t.effect !== 'splice') {
+        const size = svgEffectiveFontSize(t)
+        const rtl = t.direction === 'rtl'
+        const lines = layoutListLines(
+          {
+            text: rendered,
+            fontFamily: t.fontFamily,
+            bold: t.bold,
+            italic: t.italic,
+            letterSpacing: t.letterSpacing,
+            lineHeight: t.lineHeight,
+            fontSize: size,
+            width: t.width,
+            listStyle: t.listStyle,
+            direction: rtl ? 'rtl' : 'ltr',
+          },
+          svgMeasure
+        )
+        const fill = t.fillGradient ? gradientRefFor(t, ctx) : t.fill
+        const decor = [t.underline ? 'underline' : '', t.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+        const attrs = [
+          `font-family="${esc(t.fontFamily)}"`,
+          `font-size="${size}"`,
+          `font-weight="${t.bold ? 700 : 400}"`,
+          `font-style="${t.italic ? 'italic' : 'normal'}"`,
+          decor ? `text-decoration="${decor}"` : '',
+          t.letterSpacing ? `letter-spacing="${t.letterSpacing}"` : '',
+          rtl ? `direction="rtl"` : '',
+          `fill="${fill}"`,
+          opacityAttr(t),
+          shadowAttrs(t, ctx),
+        ]
+          .filter(Boolean)
+          .join(' ')
+        const transform = t.rotation ? ` transform="rotate(${t.rotation} ${t.x} ${t.y})"` : ''
+        const body = lines
+          .map((line) => {
+            const y = (t.y + line.y + size * 0.8).toFixed(1)
+            const anchor = t.align === 'center' ? 'middle' : t.align === 'right' ? 'end' : 'start'
+            const anchorX = t.align === 'center' ? t.x + line.textX + line.textWidth / 2 : t.align === 'right' ? t.x + line.textX + line.textWidth : t.x + line.textX
+            let out = `<tspan x="${anchorX.toFixed(1)}" y="${y}"${line.textWidth ? ` textLength=""` : ''}>${esc(line.text)}</tspan>`
+            if (line.marker) {
+              const mAnchor = rtl ? 'end' : 'start'
+              const mX = rtl ? (t.x + line.markerX).toFixed(1) : (t.x + line.markerX).toFixed(1)
+              out += `<tspan x="${mX}" y="${y}" text-anchor="${mAnchor}">${esc(line.marker)}</tspan>`
+            }
+            return out
+          })
+          .join('')
+        return `  <text ${attrs}${transform} xml:space="preserve">${body}</text>`
+      }
+
+      // v0.18 (Wave 3): auto-fit — the derived size drives every attribute
+      const effSize = svgEffectiveFontSize(t)
+
+      // v0.15 (R1): rich text — spans before the flat paths (curved text
+      // stays flat: the arc path is single-style by design)
+      if (t.curve === 0 || t.curve === undefined) {
+        const richSpans = normalizeSpans(t.spans, t.text)
+        if (richSpans) return richTextSvg(t, richSpans, ctx)
+      }
 
       // v0.6: curved text → textPath on an arc (path def carries the translate)
       const arc = arcForCurve(t.curve ?? 0, t.width)
@@ -307,24 +440,28 @@ function serializeElement(el: AnyElement, ctx: SvgContext): string {
         return `  <text ${attrs}${transform} xml:space="preserve"><textPath href="#${pathId}" xlink:href="#${pathId}">${esc(rendered)}</textPath></text>`
       }
 
-      const lines = wrapText(rendered, t.fontFamily, t.fontSize, t.bold, t.width)
-      const lineHeight = t.fontSize * t.lineHeight
+      const lines = wrapText(rendered, t.fontFamily, effSize, t.bold, t.width)
+      const lineHeight = effSize * t.lineHeight
       const fill = t.fillGradient ? gradientRefFor(t, ctx) : t.fill
-      const anchor = t.align === 'center' ? 'middle' : t.align === 'right' ? 'end' : 'start'
-      const anchorX = t.align === 'center' ? t.x + t.width / 2 : t.align === 'right' ? t.x + t.width : t.x
+      // v0.18 (Wave 3): rtl mirrors the alignment (centre stays)
+      const rtl = t.direction === 'rtl'
+      const effAlign = t.align === 'center' ? 'center' : t.align === 'justify' ? 'left' : rtl ? (t.align === 'left' ? 'right' : 'left') : t.align
+      const anchor = effAlign === 'center' ? 'middle' : effAlign === 'right' ? 'end' : 'start'
+      const anchorX = effAlign === 'center' ? t.x + t.width / 2 : effAlign === 'right' ? t.x + t.width : t.x
       // first baseline ≈ top + ascent (0.8 × fontSize approximates Konva's ascent)
-      const firstBaseline = t.y + t.fontSize * 0.8
+      const firstBaseline = t.y + effSize * 0.8
       const tspans = lines
         .map((line, i) => `<tspan x="${anchorX}" ${i === 0 ? `y="${firstBaseline.toFixed(1)}"` : `dy="${lineHeight.toFixed(1)}"`}>${esc(line)}</tspan>`)
         .join('')
       const decor = [t.underline ? 'underline' : '', t.strike ? 'line-through' : ''].filter(Boolean).join(' ')
       const attrs = [
         `font-family="${esc(t.fontFamily)}"`,
-        `font-size="${t.fontSize}"`,
+        `font-size="${effSize}"`,
         `font-weight="${t.bold ? 700 : 400}"`,
         `font-style="${t.italic ? 'italic' : 'normal'}"`,
         decor ? `text-decoration="${decor}"` : '',
         t.letterSpacing ? `letter-spacing="${t.letterSpacing}"` : '',
+        rtl ? `direction="rtl"` : '',
         `text-anchor="${anchor}"`,
         `fill="${fill}"`,
         opacityAttr(t),
@@ -360,12 +497,23 @@ function serializeElement(el: AnyElement, ctx: SvgContext): string {
     }
 
     case 'star': {
+      // v0.18 (Wave 3): parametric — points + spike ratio from the element
       const s = el as ShapeElement
       const cx = s.x + s.width / 2
       const cy = s.y + s.height / 2
-      const outer = Math.min(s.width, s.height) / 2
       const gradFill = s.fillGradient ? gradientRefFor(s, ctx) : s.fill
-      return `  <polygon points="${starPoints(cx, cy, outer, outer * 0.55)}"${s.stroke && s.stroke !== 'transparent' && s.strokeWidth ? ` stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round"` : ''} fill="${gradFill}"${opacityAttr(s)}${shadowAttrs(s, ctx)}${transformBase ? ` transform="rotate(${s.rotation} ${cx} ${cy})"` : ''} />`
+      const pts = stretchPts(starPointsEx(s.numPoints ?? 5, s.innerRatio), s.x, s.y, s.width, s.height)
+      return `  <polygon points="${ptsToSvg(pts)}"${s.stroke && s.stroke !== 'transparent' && s.strokeWidth ? ` stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round"` : ''} fill="${gradFill}"${opacityAttr(s)}${shadowAttrs(s, ctx)}${transformBase ? ` transform="rotate(${s.rotation} ${cx} ${cy})"` : ''} />`
+    }
+
+    case 'polygon': {
+      // v0.18 (Wave 3): regular polygon — same centred geometry as star
+      const s = el as ShapeElement
+      const cx = s.x + s.width / 2
+      const cy = s.y + s.height / 2
+      const gradFill = s.fillGradient ? gradientRefFor(s, ctx) : s.fill
+      const pts = stretchPts(shapePolygonPoints(s.sides ?? 6), s.x, s.y, s.width, s.height)
+      return `  <polygon points="${ptsToSvg(pts)}"${s.stroke && s.stroke !== 'transparent' && s.strokeWidth ? ` stroke="${s.stroke}" stroke-width="${s.strokeWidth}" stroke-linejoin="round"` : ''} fill="${gradFill}"${opacityAttr(s)}${shadowAttrs(s, ctx)}${transformBase ? ` transform="rotate(${s.rotation} ${cx} ${cy})"` : ''} />`
     }
 
     case 'path': {
@@ -409,8 +557,15 @@ function serializeElement(el: AnyElement, ctx: SvgContext): string {
       const im = el as ImageElement
       const href = safeHref(im.src)
       if (!href) return ''
-      const clipId = im.radius ? refId('clip') : null
-      if (im.radius) {
+      // v0.18 (Wave 3): shape mask wins over the corner-radius clip
+      const maskPts =
+        isMaskShape(im.maskShape) && im.maskShape !== 'none'
+          ? maskPolygon(im.maskShape, im.maskSides, im.maskInnerRatio)
+          : null
+      const clipId = maskPts || im.radius ? refId('clip') : null
+      if (maskPts) {
+        ctx.defs.push(`  <clipPath id="${clipId}"><polygon points="${ptsToSvg(scalePts(maskPts, im.x, im.y, im.width, im.height))}" /></clipPath>`)
+      } else if (im.radius) {
         ctx.defs.push(`  <clipPath id="${clipId}"><rect x="${im.x}" y="${im.y}" width="${im.width}" height="${im.height}" rx="${im.radius}" /></clipPath>`)
       }
       // flips mirror around the image center: x' = 2·cx − x
@@ -440,6 +595,19 @@ ${filt.overlay}` : image
       const sk = el as StickerElement
       const cx = sk.x + sk.width / 2
       const cy = sk.y + sk.height / 2
+      // v0.22 sticker packs: authored vector stickers nest inline —
+      // the exported file stays vector (same approach as plugin SVGs)
+      if (sk.svg) {
+        const open = /^<svg[^>]*>/.exec(sk.svg)
+        const end = sk.svg.lastIndexOf('</svg>')
+        if (open && end > open[0].length) {
+          const inner = sk.svg.slice(open[0].length, end)
+          const attrs = open[0]
+            .slice(4, -1)
+            .replace(/\s(?:x|y|width|height)\s*=\s*(?:"[^"]*"|'[^']*')/g, '')
+          return `  <svg${attrs} x="${sk.x}" y="${sk.y}" width="${sk.width}" height="${sk.height}"${opacityAttr(sk)}${transformBase ? ` transform="rotate(${sk.rotation} ${cx} ${cy})"` : ''}>${inner}</svg>`
+        }
+      }
       return `  <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" font-size="${sk.fontSize}" font-family="'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif"${opacityAttr(sk)}${transformBase ? ` transform="rotate(${sk.rotation} ${cx} ${cy})"` : ''}>${esc(sk.char)}</text>`
     }
 
@@ -528,6 +696,49 @@ ${filt.overlay}` : image
       return `${open}\n${content}\n  </g>`
     }
 
+    case 'chart': {
+      // v0.14 (D7): primitives → SVG. Geometry identical to the editor
+      // and video export by construction (lib/chart-geometry.ts).
+      const ch = el as ChartElement
+      const f = (n: number): string => (Math.round(n * 10) / 10).toString()
+      const parts: string[] = []
+      for (const p of chartPrimitives(ch)) {
+        switch (p.kind) {
+          case 'rect':
+            parts.push(`  <rect x="${f(p.x)}" y="${f(p.y)}" width="${f(p.w)}" height="${f(p.h)}"${p.r ? ` rx="${f(p.r)}"` : ''} fill="${p.fill}"${p.stroke ? ` stroke="${p.stroke}" stroke-width="${f(p.strokeWidth ?? 1)}"` : ''} />`)
+            break
+          case 'line':
+            parts.push(`  <line x1="${f(p.x1)}" y1="${f(p.y1)}" x2="${f(p.x2)}" y2="${f(p.y2)}" stroke="${p.stroke}" stroke-width="${f(p.width)}"${p.dash ? ` stroke-dasharray="${p.dash.join(' ')}"` : ''} />`)
+            break
+          case 'polyline':
+            parts.push(`  <polyline points="${p.points.map(f).join(' ')}" fill="none" stroke="${p.stroke}" stroke-width="${f(p.width)}" stroke-linecap="round" stroke-linejoin="round" />`)
+            break
+          case 'circle':
+            parts.push(`  <circle cx="${f(p.cx)}" cy="${f(p.cy)}" r="${f(p.r)}" fill="${p.fill}"${p.stroke ? ` stroke="${p.stroke}" stroke-width="${f(p.strokeWidth ?? 1)}"` : ''} />`)
+            break
+          case 'arc': {
+            // annular sector path (clockwise in the y-down system)
+            const x0 = p.cx + p.rOut * Math.cos(p.a0)
+            const y0 = p.cy + p.rOut * Math.sin(p.a0)
+            const x1 = p.cx + p.rOut * Math.cos(p.a1)
+            const y1 = p.cy + p.rOut * Math.sin(p.a1)
+            const x2 = p.cx + p.rIn * Math.cos(p.a1)
+            const y2 = p.cy + p.rIn * Math.sin(p.a1)
+            const x3 = p.cx + p.rIn * Math.cos(p.a0)
+            const y3 = p.cy + p.rIn * Math.sin(p.a0)
+            const large = p.a1 - p.a0 > Math.PI ? 1 : 0
+            parts.push(`  <path d="M ${f(x0)} ${f(y0)} A ${f(p.rOut)} ${f(p.rOut)} 0 ${large} 1 ${f(x1)} ${f(y1)} L ${f(x2)} ${f(y2)} A ${f(p.rIn)} ${f(p.rIn)} 0 ${large} 0 ${f(x3)} ${f(y3)} Z" fill="${p.fill}" />`)
+            break
+          }
+          case 'text':
+            parts.push(`  <text x="${f(p.x)}" y="${f(p.y)}" font-family="${esc(p.family)}" font-size="${f(p.size)}"${p.bold ? ' font-weight="700"' : ''} fill="${p.fill}" text-anchor="${p.anchor}">${esc(p.text)}</text>`)
+            break
+        }
+      }
+      const transform = `translate(${ch.x} ${ch.y})${ch.rotation ? ` rotate(${ch.rotation})` : ''}`
+      return `<g transform="${transform}"${opacityAttr(ch)}${shadowAttrs(ch, ctx)}>\n${parts.join('\n')}\n  </g>`
+    }
+
     case 'embed': {
       const em = el as EmbedElement
       const { bandH, iconR } = embedLayout(em.width, em.height)
@@ -597,11 +808,14 @@ function sanitizePathData(d: string): string {
 export function exportPageToSVG(page: PageData, designWidth: number, designHeight: number): string {
   refCounter = 0
   const ctx: SvgContext = { defs: [] }
+  // v0.18 (Wave 3): per-page size override (falls back to the design size
+  // for every pre-v0.18 document — pageSize validates + clamps)
+  const { width: W, height: H } = pageSize(page, designWidth, designHeight)
 
   // background
   let bgOut = ''
   if (page.background.type === 'solid') {
-    bgOut = `  <rect width="${designWidth}" height="${designHeight}" fill="${esc(page.background.color)}" />`
+    bgOut = `  <rect width="${W}" height="${H}" fill="${esc(page.background.color)}" />`
   } else if (page.background.type === 'gradient') {
     const bgGrad: GradientFill = {
       type: 'linear',
@@ -609,8 +823,8 @@ export function exportPageToSVG(page: PageData, designWidth: number, designHeigh
       to: page.background.to,
       angle: page.background.angle,
     }
-    const fill = gradientRefFor({ fillGradient: bgGrad, width: designWidth, height: designHeight }, ctx)
-    bgOut = `  <rect width="${designWidth}" height="${designHeight}" fill="${fill}" />`
+    const fill = gradientRefFor({ fillGradient: bgGrad, width: W, height: H }, ctx)
+    bgOut = `  <rect width="${W}" height="${H}" fill="${fill}" />`
   }
 
   const elements = page.elements
@@ -621,7 +835,7 @@ export function exportPageToSVG(page: PageData, designWidth: number, designHeigh
   const defs = ctx.defs.length ? `<defs>\n${ctx.defs.join('\n')}\n</defs>\n` : ''
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${designWidth}" height="${designHeight}" viewBox="0 0 ${designWidth} ${designHeight}">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
 ${defs}${bgOut}
 ${elements}
 </svg>

@@ -4,9 +4,10 @@ import { useEffect, useRef, useState } from 'react'
 import type Konva from 'konva'
 import { Layer, Rect, Stage } from 'react-konva'
 import type { AudioElement, PageData, VideoElement } from '@/lib/types'
-import { gradientProps } from '@/lib/editor-utils'
+import { gradientProps, pageSize } from '@/lib/editor-utils'
 import { animateElementAt, pageAnimationDuration } from '@/lib/animations'
 import { beatEnvelopeAt, beatSourceOf } from '@/lib/media/beat-detect'
+import { playSfx } from '@/lib/sfx'
 import { PreviewElements } from './element-node'
 
 interface PreviewStageProps {
@@ -31,6 +32,9 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
   const layerRef = useRef<Konva.Layer | null>(null)
   const stageRef = useRef<Konva.Stage | null>(null)
   const [size, setSize] = useState({ w: 0, h: 0 })
+  // v0.18 (Wave 3): per-page size — derived once here so every caller
+  // (preview, presenter, thumbnails) gets page overrides for free
+  const { width: pw, height: ph } = pageSize(page, designWidth, designHeight)
 
   useEffect(() => {
     const el = containerRef.current
@@ -43,9 +47,9 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
     return () => ro.disconnect()
   }, [])
 
-  const scale = size.w > 0 && size.h > 0 ? Math.min(size.w / designWidth, size.h / designHeight) : 0
-  const offsetX = size.w > 0 ? (size.w - designWidth * scale) / 2 : 0
-  const offsetY = size.h > 0 ? (size.h - designHeight * scale) / 2 : 0
+  const scale = size.w > 0 && size.h > 0 ? Math.min(size.w / pw, size.h / ph) : 0
+  const offsetX = size.w > 0 ? (size.w - pw * scale) / 2 : 0
+  const offsetY = size.h > 0 ? (size.h - ph * scale) / 2 : 0
   // v0.11.1 fix: the Konva Stage only renders once the ResizeObserver has
   // measured the container (scale > 0), but both playback effects used to
   // bail on the first run (layerRef still null) and their deps never changed
@@ -57,11 +61,20 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
   const bg = page.background
   const bgProps =
     bg.type === 'gradient'
-      ? gradientProps(bg.from, bg.to, bg.angle, designWidth, designHeight)
+      ? gradientProps(bg.from, bg.to, bg.angle, pw, ph)
       : { fill: bg.color }
 
   // ── v0.5: element animation playback (rAF timeline over Konva nodes) ──
   const hasAnimations = animated && page.elements.some((e) => e.animation && e.animation.kind !== 'none')
+  // Sound wave: page-transition SFX — fires when this page's animated
+  // stage mounts (the incoming page of a transition; outgoing pages
+  // render non-animated, so no double-fire). reduce-motion mutes it —
+  // the same accessibility posture as the animation itself.
+  useEffect(() => {
+    if (!animated || reduceMotion || !stageReady) return
+    const sfxId = page.transition?.sfxId
+    if (sfxId && page.transition?.kind !== 'none') playSfx(sfxId, 0.7)
+  }, [animated, reduceMotion, playKey, stageReady, page])
   useEffect(() => {
     const layer = layerRef.current
     const stage = stageRef.current
@@ -94,11 +107,20 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
     const total = pageAnimationDuration(page) + 0.1
     let raf = 0
     let stopped = false
+    // Sound wave: element SFX fire once, on the rAF clock, when the
+    // element's animation triggers (t crosses its delay) — synced
+    // with the visual timeline, cancelled with it.
+    const fired = new Set<string>()
 
     const tick = (now: number) => {
       if (stopped) return
       const t = Math.min((now - start) / 1000, total)
       for (const el of animatable) {
+        const sfxId = el.animation?.sfxId
+        if (sfxId && !fired.has(el.id) && t >= (el.animation?.delay || 0)) {
+          fired.add(el.id)
+          playSfx(sfxId, 0.8)
+        }
         const node = layer.findOne(`#${el.id}`)
         const base = bases.get(el.id)
         if (!node || !base) continue
@@ -136,7 +158,7 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
       cancelAnimationFrame(raf)
       resetNodes(layer, page, bases)
     }
-  }, [page, hasAnimations, reduceMotion, playKey, designWidth, designHeight, stageReady])
+  }, [page, hasAnimations, reduceMotion, playKey, pw, ph, stageReady])
 
   // ── v0.11: media playback — audio elements, video frames, Beat Sync ──
   // Presentation/preview is where media plays (the editor canvas always
@@ -291,7 +313,7 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
       {scale > 0 && (
         <Stage ref={stageRef} width={size.w} height={size.h}>
           <Layer listening={false} x={offsetX} y={offsetY} scale={{ x: scale, y: scale }}>
-            <Rect width={designWidth} height={designHeight} {...bgProps} />
+            <Rect width={pw} height={ph} {...bgProps} />
           </Layer>
           <Layer
             ref={layerRef}
@@ -299,7 +321,7 @@ export default function PreviewStage({ page, designWidth, designHeight, animated
             x={offsetX}
             y={offsetY}
             scale={{ x: scale, y: scale }}
-            clip={{ x: 0, y: 0, width: designWidth, height: designHeight }}
+            clip={{ x: 0, y: 0, width: pw, height: ph }}
           >
             <PreviewElements elements={page.elements} />
           </Layer>

@@ -3,6 +3,2369 @@
 All notable changes to Canvix will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+### Added — v0.35.1: browser spellcheck in the editing overlays (D10, first slice)
+
+The roadmap called this slice "nearly free" — it is, and now it's on:
+`spellCheck` on the text overlay and the table-cell overlay. The one
+real fix it needed: in the rich-mirror editing mode the overlay's
+glyphs are hidden for the styled mirror, and the native squiggle
+follows the textarea's `color` — so the old `color: transparent` also
+hid the spellcheck underline. The mirror now keeps `color` at the
+element's real fill and hides the glyphs via the `.cv-rich-editing`
+class (`-webkit-text-fill-color: transparent` — as a CSS class because
+React drops `WebkitTextFillColor` from inline style objects): visible
+squiggles, invisible glyphs, styled mirror untouched. Locked by two
+assertions in the rich-text e2e (the spellcheck attribute + the color
+contract, checked once spans exist and the mirror mounts). The
+dedicated "Check spelling" pass (ROADMAP D10's S/M part) remains open.
+
+### Added — v0.35.0: mobile editing M1+M2 — touch-first selection, long-press menus, double-tap zoom, bottom-sheet properties
+
+The displaced v0.16 mobile block's first two epics (ROADMAP §4.1) —
+the last unchecked README promise, shipped on the project's own
+cadence (`docs/MOBILE-EDITING.md`). The pending NLnet application's
+WP3 funded remainder is now M3 plus the responsive-verification audit
+— no deliverable is funded twice.
+
+- **Touch-first selection chrome (M1)** — 24×24 selection handles
+  (WCAG 2.5.8 target-size minimum) whenever the primary pointer is
+  coarse (`(pointer: coarse)` via `useSyncExternalStore` —
+  viewport-agnostic, so a touch laptop with a mouse keeps the 10px
+  chrome); rotation offset and padding scale with it.
+- **Fixed: Transformer chrome was double-compensated** — Konva's
+  Transformer renders anchors/border/padding in ABSOLUTE stage px (it
+  overrides `getAbsoluteTransform` to ignore ancestors), but the props
+  divided every value by zoom: at fit zoom 0.29 the "10px" handles
+  were 34.6 screen px and Konva's corner rotate zones (anchorSize × 2)
+  were 69 screen px invisible squares that swallowed taps far outside
+  a selection — near-selection taps could never deselect. Chrome is now
+  plain screen px; mice finally get true 10px handles at every zoom.
+- **Double-tap zoom (M1)** — canva-mobile toggle: below 100% a
+  double-tap on the page background zooms to exactly 100% anchored at
+  the tap point; at/above it, back to the fit view. Decisions are pure
+  and unit-pinned (`lib/touch-gestures.ts`).
+- **Long-press context menus (M1)** — the touch analogue of
+  right-click: 480ms press with a 12px slop; element presses select
+  first (outermost `cv-element` resolution — nested group children map
+  to their group), empty presses get the page menu. A gesture lock
+  freezes pan/pinch behind the open menu; an Android guard absorbs the
+  synthesized `contextmenu` event. The menu now also closes on outside
+  touchstart — taps on the Konva canvas never synthesize `mousedown`,
+  so it previously could not be dismissed by tapping outside on a
+  phone.
+- **Widened line hit areas (M1)** — line/stroke hit-stroke floor rises
+  from 14 to 44 page-px on coarse pointers (~3× the tappable band at
+  phone zoom); deliberately not zoom-scaled to keep memoized
+  ElementNodes from re-rendering every pinch frame.
+- **Bottom-sheet properties (M2)** — selecting an element on phones
+  shows the full contextual toolbar as a wrap-layout sheet (grab
+  handle, typed element title, close) with 40px targets, replacing the
+  one-row 40-icon horizontal scroll. The canvas stays interactive —
+  tapping empty canvas deselects and the sheet follows.
+- **Acceptance** — 6 unit tests pin the gesture decisions; 6 e2e tests
+  on a Pixel 7 touch context drive real taps, a real held press and
+  the wrap layout (`tests/e2e/mobile-touch.spec.ts`), including the
+  thin-line widened hit band (a tap 5px off the stroke selects where
+  the mouse-era ±2px band could not).
+
+### Fixed — v0.34.4: hardened release images — the multi-arch pipeline on top of PR #100's native ARM64 builds
+
+The native ARM64 release publishing from PR #100 (itself born from
+issue #99, root-caused and hardware-verified by @wayangm) grew the
+other half of the promise: a unified multi-arch `ghcr.io/mir-ashiq/canvix`
+and release gating that cannot publish an unverified image.
+
+- **Build once, test that exact artifact, publish it without
+  rebuilding.** PR #100 smoke-tested the compose-built image but
+  pushed a *rebuilt* one. The first pass of this PR still relied on
+  a second buildx invocation reusing the layer cache — a cache hit
+  is not a cryptographic identity guarantee. Now each architecture
+  pushes ONLY an internal staging tag, records the pushed DIGEST,
+  pulls that exact digest back from the registry (anonymously), and
+  runs the full native smoke test on it; the promote stage then
+  writes every user-visible tag as a registry-side operation on
+  those verified digests. The tested artifact IS the published
+  artifact, by digest.
+- **Full native smoke parity.** The release smoke test was a health
+  probe; it is now the same script the per-push CI job runs —
+  `scripts/docker-smoke-test.sh`: postgres up, migrate-on-boot,
+  the 366-template sync, health?v=2 JSON, register + session, a
+  full container restart proving data persistence, landing page,
+  both funding files, plus an architecture assertion so an emulated
+  build cannot pass for a native one. amd64 and arm64 verification
+  can no longer drift apart — one script, two runners.
+- **Stable aliases are release-gated — and version tags are
+  protected.** Manual dispatch runs publish ONLY into a `test-`/`dev-`
+  namespace (validated by `scripts/release-tags.sh`: asking for
+  `0.34.3`, `v0.34.3`, `latest` or any alias is rejected, not
+  honored); prereleases publish only their immutable `v<version>`
+  tags; and ALL alias writes moved into the single promote stage, so
+  `latest`/`latest-amd64`/`latest-arm64` move together, only after
+  both architectures passed. Release tags keep their leading `v`
+  (`v0.34.3`, `v0.34.3-arm64` — the documented convention). A global
+  concurrency group serializes all publishing runs.
+- **Multi-arch manifest, digest-pinned and structurally verified.**
+  The promote stage creates the unified `v<version>` (+ `latest` on
+  stable releases) manifest from the exact verified digests and then
+  re-verifies it as structured JSON: exactly one linux/amd64 and one
+  linux/arm64 entry, each mapping to a verified digest, plus an
+  attestation manifest per arch. `docker pull canvix:latest` on any
+  host resolves to an architecture that was actually tested.
+- **Supply chain.** Every third-party action pinned to a full commit
+  SHA; per-job least-privilege permissions; SBOM (SPDX) + provenance
+  attestations pushed with each image; cosign keyless signatures on
+  the per-arch images AND the unified index, each signature verified
+  against the workflow's own OIDC identity before the run finishes;
+  a verify-public job proving the promoted tag answers an anonymous
+  registry round-trip; and the end-user install path itself
+  exercised in-pipeline — an anonymous pull of the promoted tag plus
+  the full smoke suite through `docker-compose.prebuilt.yml`.
+- **Round-2 release-safety hardening.** The unified index is joined
+  under an internal staging tag and fully verified — structured
+  manifest assertions (including duplicate-platform rejection),
+  cosign signatures on every layer, an anonymous pull and the
+  prebuilt-compose install test — BEFORE any official tag or alias
+  is written; the published unified tag is asserted byte-identical
+  to the signed candidate. Official version tags are immutable
+  (re-promotion refuses to overwrite them), the `latest*` aliases
+  only move forward (a release older than what `latest` serves is
+  refused), prerelease/manual names colliding with arch or staging
+  tag shapes are rejected at resolve time, the empty manual-tag
+  fallback is the namespace-legal `test-manual`, and the
+  mid-promote failure guarantee (signing/verify/install failure ⇒
+  aliases untouched) is asserted by the regression suite.
+- **Regression tests for the promotion logic.**
+  `scripts/test-release-pipeline.sh` (32 fixtures: version-tag
+  protection, namespace enforcement, alias rules, prerelease
+  isolation, injection attempts, workflow structural invariants) +
+  `src/lib/release-pipeline.test.ts` run it inside the unit suite,
+  so a refactor that quietly reintroduces any of these defects fails
+  `npm test`.
+- **The no-build self-host.** `docker-compose.prebuilt.yml` +
+  `.env.docker.prebuilt.example`: postgres + the pulled image,
+  nothing compiled on the host. docs/DOCKER.md gained the full
+  prebuilt guide — host matrix (Oracle Ampere, AWS Graviton,
+  Hetzner ARM, Apple Silicon, Raspberry Pi 5), version pinning,
+  pull-only upgrades, backup/rollback for the prebuilt stack, and
+  troubleshooting. RELEASE-CHECKLIST.md documents the image pipeline
+  as a release step.
+
+### Fixed — v0.34.3: the arm64 self-host build (issue #99) — openssl detection + the arch-agnostic toolchain guard
+
+`docker compose up -d --build` failed on **linux/arm64** hosts at the
+runner's migrate-toolchain step (`✗ migrate toolchain install failed`)
+while everything before it built fine — two independent platform
+quirks, both reported and root-caused by @wayangm on a real ARM64 VPS:
+
+- **The runner stage lacked the `openssl` CLI package.** Prisma shells
+  out to `openssl version` to pick its engine binaryTarget; without the
+  package, detection fails on a bare `node:22-slim` image and Prisma
+  defaults to the `openssl-1.1.x` target — a binary name bookworm
+  (libssl3 only) cannot run. The runner now installs `openssl` alongside
+  dumb-init/curl/ca-certificates, so detection resolves to
+  `linux-arm64-openssl-3.0.x` on arm64 (and stays correct on x64).
+- **The toolchain guard hardchecked the x86_64 binary name.**
+  `test -x …schema-engine-debian-openssl-3.0.x` never passes on aarch64,
+  where the binary is `schema-engine-linux-arm64-openssl-3.0.x`. The
+  guard is now arch-agnostic (`ls …schema-engine-*`): it accepts
+  whichever per-arch binary was downloaded and still fails loudly when
+  none exists.
+
+Dockerfile comments + docs/DOCKER.md updated to describe the per-arch
+binary names. The CI docker job (amd64 build + compose smoke) keeps
+validating the x64 path; the arm64 path is validated by the reporter's
+host per this fix.
+
+### feat(v0.34.2): AUTO-DELETE (optional), the plan that never dies, the Stop button that finally stops
+
+Two production reports from the same day, three fixes at the cause:
+
+- **AUTO-DELETE (optional, default OFF).** A toggle in the Canvix AI
+  composer pre-approves the destructive tools (`delete_elements`,
+  `clear_page`, `delete_page`) for the whole run: no approval dialog,
+  server-side `awaitConfirm` skipped via `body.confirmed` — and a
+  mid-run flip auto-answers any gate that still asks. Off by default,
+  persisted per browser; Undo agent work and version history remain
+  the safety net. Fixes along the way: the SECOND destructive call of
+  an approved tool used to wait 120s on the server for a confirmation
+  the client never showed, time out as "declined" — while the client
+  had already applied it (a divergence); every auto/applied
+  destructive the server was not pre-told about now answers its
+  confirm explicitly.
+- **THE PLAN THAT NEVER DIES (the Kashmir incident).** A premium
+  travel-ad brief ended at "3 steps · 0 actions — stopped after 3
+  rejected plan_layout calls": missing section names, non-numeric
+  y/height, more sections than the page can host. The v0.32.4 lesson
+  (never make the model redo geometry) now covers ARGUMENTS too —
+  names are labels and y is an ordering hint, so both are SYNTHESIZED
+  and disclosed (a bare string entry becomes a name); floor-infeasible
+  compositions are TRUNCATED to the first fitting prefix by the new
+  `solvePlanBandsTruncating` wrapper (order kept, drop disclosed).
+  plan_layout now rejects only when the sections are unusable at all
+  or the canvas is genuinely full — the bounded rejection budget
+  stays as the honest stop.
+- **THE STOP BUTTON.** The client-side abort worked mid-stream; three
+  server/client dead-ends did not: (1) the post-run vision critique
+  rode its own unabortable fetch — Stop during it did nothing and the
+  panel stayed busy forever; it now rides the run's AbortSignal.
+  (2) An abort left every pending bridge waiter (confirm/ack/brief/
+  capture) dangling up to 45–120s before the loop noticed; the abort
+  listener now releases them all at once, and the bridge promises
+  never register on a stopped run. (3) An aborted run persisted as
+  `running` forever (excluded from the ledger AND recovery); it now
+  persists and finalizes as `stopped` — recovery never resumes a
+  deliberate stop.
+
+Tests: the truncation contract replaces the old reject pin; +4 unit
+regressions (arg synthesis, the Kashmir loop run that now builds, the
+genuinely-full honest stop, stop-persist); +3 e2e (mocked SSE): the
+approval gate default, auto-delete without asking (incl. body.confirmed),
+Stop releasing a hanging critique. 1,850/1,850 unit; CHANGELOG's
+leftover `<<<<<<< HEAD` merge markers from PR #95 resolved.
+
+### Fixed — v0.33.1: the live-repro convergence — the focal-size default and the unmet-message math
+
+The v0.33.0 live reproduction (49 steps · 36 actions, brief validated
+with a real photo focal, honest audit disclosure) exposed two
+convergence defects, both fixed:
+
+- **The illustration default size was fixed at 420px** — 8.1% of a
+  1240×1754 poster, under the feature contract's ≥10% focal
+  threshold, and the model churned six attempts trying to satisfy a
+  size it was never told. add_illustration now defaults to the
+  page-adaptive focal size (max(420, ceil(√(10% of the page)))).
+- **The illustration unmet message carried no math.** It now names
+  the exact minimum (e.g. "at least 467×467px, 10% of 1240×1754")
+  and the resize path (add_illustration defaults to it, or
+  update_elements {width, height}).
+
+Harness: +2 regression tests (the adaptive default on square vs
+poster canvases; the unmet-message math + resize path) — 1,779/1,779.
+
+### feat(v0.33.0): the design-quality architecture — server-resolved assets, the visual-feature contract, asset-visibility audit, the native effects surface
+
+One brief, one review ("a program that places elements at
+coordinates that passes geometry tests"), five deterministic root
+causes, all fixed at the architecture level — no poster-specific
+hardcoding:
+
+- **Assets resolve SERVER-SIDE (fail-closed).** add_icon,
+  add_illustration and add_sticker passed raw queries to the client
+  and hoped; unknown concepts were acked {ok:true} while NOTHING
+  was created (the NEON 2027 poster claimed four stickers — two
+  never existed: there is no "robot" in the 562-icon pack). The
+  offline packs are pure data: the server resolves queries
+  (add_sticker now reaches the 160+ VECTOR sticker library,
+  add_icon the 562 icons, add_illustration the 48 illustrations),
+  REJECTS unknowns with real resolvable examples, and passes the
+  resolved asset + the model's OWN geometry — icons/illustrations/
+  stickers land exactly where the model placed them (the old path
+  default-centred every icon and ignored x/y/size). The client
+  additionally acks no-op result strings as failures (a no-op is
+  not success), exhaustively pattern-matched so "no overlaps —
+  layout is clean" still acks ok.
+- **The visual-feature contract.** The brief contract knew three
+  composite kinds; the NEON brief's asks (central illustration,
+  floating stickers, call to action, gradients, shadows) extracted
+  NOTHING — "brief validated" was true-and-empty. Six new
+  checkable feature kinds — illustration (a ≥10% focal element;
+  small icons never qualify), stickers (with counts), cta-button
+  (a filled shape + short actionable text; bare text never
+  passes), gradients, shadows, text-effects — are extracted as
+  MANDATORY requirements and validated against real canvas state,
+  including the new gradient/textEffect/shadow context fields.
+- **The audit sees non-text elements.** Present ≠ visible now holds
+  for art too: stickers/icons/illustrations/photos entirely
+  off-canvas, sliver-sized, or fully covered by a higher opaque
+  element are reported as defects.
+- **The native effects surface — exposed (and actually applied).**
+  The editor has supported gradient fills (shapes + text),
+  per-element shadows and neon/glow/drop text effects since v0.3;
+  the agent's tool surface never exposed them, so "use gradients,
+  shadows, creative typography" briefs were physically impossible
+  to satisfy. add_shape takes gradientFrom/gradientTo/
+  gradientAngle, add_text takes effect ("neon", "glow"…),
+  update_elements patches gradient/textEffect/shadow — and now
+  actually APPLIES rotation, opacity, italic, underline, strike,
+  uppercase, align, curve, flipH/V, brightness, contrast,
+  saturation, locked, visible (previously validated server-side,
+  then silently dropped by the client whitelist).
+- **Composition intelligence in the plan.** The create/improve
+  prompt REQUIRES: one dominant focal element (≥10% of the page —
+  never a text-only page), layered background treatment
+  (set_background + low-opacity shapes or a gradient band), a
+  composite CTA button (filled rounded rect + text, never bare
+  text), placed accents (x/y/size on every sticker/icon), and
+  theme effects on futuristic/neon briefs. The skills playbooks
+  teach the same with the concrete tool calls.
+- **Transient-provider retry.** Upstream 429s and network blips
+  killed live runs mid-build and shipped degraded, half-built
+  posters; the route's chat call retries transient errors ×2 with
+  backoff before surfacing them.
+
+Harness: +18 regression tests (server-side resolution, geometry
+passthrough, unknown-concept rejections, the effects surface, the
+feature contract including the bare-CTA failure and the ≥10% focal
+threshold, the asset-visibility audit, and the full-circle
+honesty: done with unmet stickers → the resolved add_sticker →
+accepted only then) — 1,777/1,777 expected.
+
+### Fixed — v0.32.8: the NEON 2027 agent runs — scaled plans, the emitted capture, the `type#id` alias
+
+One brief, three runs, three deterministic defects:
+
+- **Run 1 (create, 0 actions):** a reasonable 7-section poster plan
+  exceeded the safe area; the model cannot redo height arithmetic,
+  and three infeasible rejections ended the run with ZERO elements
+  ("ask the user for a smaller composition or fewer sections").
+  **Fix:** the plan solver now SCALES oversized section heights
+  uniformly to fit (each band floored at 56px, the model's relative
+  hierarchy kept, the scaling DISCLOSED); on an occupied canvas it
+  shrinks sections into the free space (bounded ×0.88 passes,
+  floored) before declaring infeasible. Infeasible survives only
+  for compositions that cannot fit even at the floor — reported
+  with the exact math AND the maximum section count that fits. The
+  system prompt states the computed per-page section budget up
+  front, and the plan-rejection guard message points at the fixable
+  cause (malformed sections / floor-infeasible composition), never
+  at the user's brief.
+- **Run 2 (create, 70 actions):** "Visual critique UNAVAILABLE
+  (canvas capture timed out or no client)" — the `capture` event
+  was in the protocol and handled by the panel but NEVER EMITTED,
+  so every create/improve run stalled the full capture timeout and
+  the in-run vision critique never ran once. **Fix:** the loop
+  emits `capture` before awaiting the bridge answer. Also: a
+  quality-audit residue after the first fix round now gets ONE more
+  bounded pass (`auditFixRounds`: 2) before the honest disclosure.
+- **Run 3 (edit, "fix issues"):** "Stopped after 3 consecutive
+  invalid tool calls." Root cause: the serialized context, the audit
+  findings and the overlap reports all print ids as `text#abc123` —
+  the model passed that notation verbatim into `ids:[...]` and was
+  rejected three times. **Fix:** id lists accept the `type#id` alias
+  (prefix stripped, bare id validated — the same alias discipline as
+  the color/fontColor/textColor patch aliases), and the SECOND
+  consecutive rejection carries an explicit recovery note (refresh
+  ids via get_page_state, retry to spec) before a third can end the
+  run.
+
+Unit harness: +11 regression tests (scaled plans, floor
+infeasibility, occupied-canvas shrink, the emitted capture, the
+second audit round, the id alias, the recovery note) — 1,759/1,759.
+
+### Fixed — v0.32.7: the funding.json .well-known URL-form mismatch
+
+- **The failure:** `canvix.app/.well-known/funding-manifest-urls` listed
+  the manifest URL in exactly one form (`raw.githubusercontent.com/…`),
+  but the fundingjson.org checkers do **exact-string membership**: the
+  grants-directory crawl looked for the `github.com/…/raw/refs/heads/main/…`
+  form and the official validator was handed the `github.com/…/blob/main/…`
+  form — both reported "manifest URL … was not found in the .well-known
+  list" while the file was live, and the directory listing kept the
+  repository link flagged "Unverified URL".
+- **The fix:** the well-known file now lists every fetchable form of
+  the manifest URL (six lines — the raw forms verified byte-identical,
+  the blob form being GitHub's file view);
+  **canvix.app/funding.json** now serves a byte-identical copy of the
+  manifest (was 404); and the repository itself gained
+  `.well-known/funding-manifest-urls` plus the schema-documented
+  `repositoryUrl.wellKnown` in-repo verification (the official v1.1.0
+  schema's own pattern for repository URLs — github.com cannot serve
+  /.well-known per repository).
+- Guards: the unit test asserts the six-line list, repo↔public file
+  identity and the byte-identical domain copy; e2e smoke + the CI docker
+  job assert both routes serve the exact bytes. Unit 1,748/1,748 (+3);
+  e2e smoke +1 spec.
+
+### Changed — v0.32.7: spatial intelligence, intent, persistence, resilience
+
+- **2D spatial map** (spatial.ts): rotation-aware AABBs, z-order,
+  intentional layering (a card behind its text is not a collision),
+  section-scale band blocking with partial-occupancy disclosures,
+  2D free regions, text-hierarchy ladder — wired into the plan
+  solver, tool observations, the audit and the system prompt.
+- **Context-aware editing** (intent.ts): add / replace / reposition
+  / restyle / redesign / remove / refine / review — deterministic,
+  shown live in the panel. The plan-first gate fires only for
+  create/add/redesign; a "check and fix" run is never bounced into
+  planning new sections.
+- **Persistent execution + recovery:** DesignAgentRun.status/state
+  (migration 0016) — the run's brief, plan, applied actions and
+  verification milestones persist live; a provider/network
+  interruption marks the run interrupted and the NEXT run injects
+  the snapshot as recovery context: complete, never re-add.
+- **Provider resilience** (chat-resilience.ts): bounded exponential
+  backoff for transient errors (auth/config errors fail fast), a
+  per-provider circuit breaker, and the CONFIGURED fallback chain
+  (user BYOK → instance slot → env/file; ZAI_NO_FALLBACK=1 opts
+  out). Gateway-reported tokens accumulate in the run's usage.
+- **Verification completed:** blocking audit issues (contrast,
+  overlap, off-canvas, obscured, duplicates, empty sections) get
+  one bounded fix round, then the re-audit is authoritative —
+  remaining blockers end the run INCOMPLETE. Advisories (alignment,
+  typography, hierarchy, deep margins) disclose, never block. The
+  brief validator adopts the design engine's NFC-exact contract.
+- **Tests:** +50 regressions (spatial, intent, resilience, loop);
+  recovery e2e (mocked route, real editor); the live benchmark spec
+  (CANVIX_BENCH_LIVE=1, real provider) writes docs/BENCHMARK-v0.32.7.md.
+  Fixed: the panel crashed on a partial brief event.
+- **Fixed: the discuss misroute during provider outages** (router.ts).
+  The entire fix/improve family — "fix it", "fix the design", "improve
+  this poster", "make it look cool", "it looks like shit", "redesign
+  the poster" — fell through the heuristic lists to the model router,
+  and when the provider was down (429/502, exactly when users retry a
+  broken design) the catch kept the catch-all: DISCUSS. A write request
+  became a product chat that touched nothing. The fix/improve family
+  now classifies deterministically: whole-artifact fixes route to
+  improve, element-level fixes ("fix the title", "change the app
+  icon") stay edits, product talk ("improve the app", "fix the Canvix
+  agent tool loop") stays discuss, interrogatives never create, and a
+  new fallbackMode() classifies remaining design vocabulary by canvas
+  state (empty → create, populated → edit) whenever the model router
+  fails or answers garbage. +5 regressions from the live JNV Baramula
+  poster session (26 Nov 2026).
+
+### Changed — v0.32.6: ONE agent, ZERO selectors + the canvas map
+
+- **One surface:** the five-tab unified app (Chat / Generate / Write /
+  Image / Theme) and the seven mode chips (Auto / Create / Edit /
+  Review / Improve / Explain / Plan) are GONE — the app IS the agent.
+  Every message is classified and executed by the agent itself.
+  Deleted surfaces: UnifiedAIApp, DesignAgentApp ("Design agent"),
+  MagicWriteApp, AIImageApp, AIThemeApp (their routes remain APIs).
+- **The canvas map:** existing elements become occupied bands
+  (merged, disjoint, refreshed after every apply). Plans are fitted
+  into the FREE intervals between them — never on top of existing
+  content. Infeasible plans return the exact occupancy map and the
+  largest free interval. The plan observation shows the map ("CANVAS
+  MAP — existing elements occupy y …; your sections were fitted into
+  the FREE space").
+- Unit 1,745/1,745 (+5 canvas-map regressions); e2e updated
+  (wave4's AI-theme TAB test retired with its tab).
+
+### Fixed — v0.32.5: the P0 plan-validator regression (server-computed geometry)
+
+- **The failure:** a valid creative brief ("Design a bold Instagram
+  post for a coffee launch") died at three rejected plan_layout
+  calls with ZERO elements — every rejection cost a strike, and the
+  model was asked to redo the gap arithmetic it could not do.
+- **The server computes geometry now** (`plan-repair.ts`, pure):
+  valid plans accepted unchanged; repairable plans AUTO-REPAIRED
+  (heights, order, contents kept; positions/gaps computed
+  deterministically and disclosed); infeasible plans rejected with
+  the exact math (never fabricated). The model never re-attempts
+  arithmetic.
+- **Plan rejections are no longer strikes** — a separate bounded
+  budget (3 consecutive) stops honestly with the infeasibility math.
+  Genuine failures (invalid JSON, unknown tools, other tool errors)
+  still strike; destructive confirmation and all resource guards
+  unchanged.
+- **Zero-action runs skip visual critique** — both the loop's
+  done-time vision round and the client's Phase-7 pass (a dead run
+  used to critique the EMPTY canvas).
+- **A failure is never a green check** (`outcome.ts`): disclosed
+  failures render with an amber alert; create/improve turns that
+  applied nothing say so explicitly.
+- **Agent telemetry:** `[agent:telemetry]` JSON lines for plan
+  rejections/repairs and guard-exit outcomes (geometry and outcomes
+  only — no credentials).
+
+### Added — v0.32.4: deterministic design correctness
+
+- **Hard plan validation:** plan_layout REJECTS invalid geometry
+  (gaps < 40px computed for real — the old 24px overlap slack is
+  gone; bands beyond the page; negative y) with the exact numbers;
+  safe-area intrusion stays a warning. Validated bands ride the
+  plan action.
+- **Duplicate detection in the quality audit:** near-twin texts
+  (same normalized text + overlapping boxes / centers < 80px) and
+  layered twin shapes (same type/size/fill + centers < 24px) are
+  reported with both ids; intentional repetition (3-card rows,
+  distant repeats) passes; nothing is auto-deleted.
+- **Plan adherence:** an empty planned section is a finding.
+- **Wrap-up audits too:** guard exits with applied changes run the
+  audit once and disclose the residue — the live coffee run's
+  duplicate survived precisely because the wrap-up path skipped it.
+- **Per-design run ledger** (`DesignAgentRun`, migration 0015):
+  compact rows of what each run did, fed into the next run's system
+  prompt; best-effort, never blocks a run.
+- **list_fonts is real:** the sanitizer has pointed at it since
+  v0.29 but the tool never existed. Read tool over the 369-family
+  catalog (query + cap); the prompt's font sample shows the total.
+- **Margin advisory:** text deep in the 6% margin (>40px) is
+  disclosed; full-bleed shapes are a design choice, not a finding.
+
+### Added — v0.32.3: plan-first, geometry ground truth, conversation memory
+
+- **Conversation history reaches the loop:** `LoopDeps.history`
+  (route-sanitized, last 12 turns) enters the model conversation
+  verbatim as `[system, ...history, request]`; compaction keeps the
+  whole head — only the tool-observation middle is folded. Follow-ups
+  like "make another one like the last one" keep their meaning.
+- **CANVAS GEOMETRY ground-truth block** in the system prompt: page
+  bounds, origin, y-down, the computed 6% safe area, exact element
+  boxes (`@(x,y) WxH`), background via `set_background` only.
+- **Plan-first is structural:** a create run's first element write
+  before any `plan_layout` is redirected once (geometry first, then
+  colors/content); planned runs and edit runs are never bounced;
+  never a hard block.
+
+## [Unreleased] — Unified Canvix AI hardening + the reproduction fix
+
+> The external-review hardening (v0.32.1) and the production
+> reproduction fix (v0.32.2) — write-ups in
+> `docs/UNIFIED-AI-MILESTONE.md`.
+
+### Fixed — the production reproduction (v0.32.2): "Canvix AI ignores creative requests and loops on an empty canvas"
+
+- **Intent classification (`router.ts`):** social-media posts,
+  stories, reels and platform names are first-class artifact nouns
+  ("Design a bold Instagram post for a coffee launch" routed to EDIT
+  because the artifact vocabulary missed them). Styling adjectives
+  (bold/minimal/elegant/dark/colorful) are no longer edit evidence in
+  any list — an adjective describes the requested design; the verb
+  carries edit intent, so "Make the existing title bold" still routes
+  to edit. "What is wrong …" joins the review guard; artifact nouns
+  inside existing-element references ("make the poster title bold")
+  stay edits.
+- **The original request reaches the model (`loop.ts`):** the loop's
+  conversation opened with a synthetic "User request mode: edit.
+  Begin." instead of the user's actual words. `request` is now a
+  MANDATORY `runAgentLoop` input and becomes the first user message,
+  verbatim — preserved through compaction, retries and tool
+  observations.
+- **Honest completion:** a create/improve run that applied zero
+  design changes can no longer report success — the first such done
+  is bounced with build guidance, the second ends as `INCOMPLETE —
+  no design changes were made` with a `NOT completed` verification;
+  the strikes/idle/cycle/provider guards report the same honest
+  framing. Guards unchanged (nothing bypassed, no limits raised).
+  A pinned edit mode on an empty canvas is respected, not converted —
+  the model explains and asks what to create instead of looping.
+- Regressions: 9 new unit tests (the five mandatory mode cases,
+  request-as-first-message, compaction survival, the scripted
+  reproduction with no `get_page_state` loop, the honest empty
+  report) + a new browser e2e (`unified-ai-reproduction.spec.ts`)
+  running the exact reproduction through the real editor: Auto mode
+  sends the verbatim request unpinned, the created design saves,
+  reopens and is editable through the real properties UI.
+
+### Added — design provenance (the contract that persists, verified)
+
+- `DesignProvenance` model (migrations `0013` + `0014`): the brief an
+  autonomous generation was verified against, stored on the applied
+  design — with a SERVER-SIDE verification verdict (`verified`,
+  `verifiedAt`) that is re-checked on every design save and bound to
+  the saved document. The design GET returns it as `aiProvenance` and
+  the editor hydrates the brief (payload-vs-brief hydration bug fixed
+  with a regression test).
+- Contracts enter the store only through the **design save**: the
+  apply flow queues a pending contract and `PUT /api/designs/[id]`
+  persists + verifies it against the final saved pages. The
+  client-supplied `PUT /api/designs/[id]/ai-provenance` is REMOVED
+  (an authorized editor could previously store any brief with an
+  unearned `passed`); the GET stays.
+- `GET /api/designs/[id]/ai-provenance` + the design GET: link
+  viewers receive the shareable contract (brief, verification state)
+  but NEVER the original generation prompt — that ships only to
+  editors/owners (privacy hardening).
+- `mergeBriefs` / `normalizeStoredBrief` (`src/lib/agent/brief.ts`):
+  the stored contract merges with every chat-agent run on that design
+  — union semantics, dimensions dropped (the design owns geometry
+  after fit-pages). Restrictions and notes SURVIVE persistence;
+  over-limit briefs are REFUSED at save time (never stored truncated
+  or capped — no silent weakening).
+- Live-DB e2e (`tests/e2e/unified-ai-provenance.spec.ts`): the
+  apply→save flow, the strict server-side verdict, viewer privacy,
+  junk/over-limit refusals, missing-id 404s.
+
+### Changed — the two agents share one foundation
+
+- **Shared provider resolution:** the agent vision path and the shared
+  verification route (`/api/ai/agent/vision`) now resolve the vision
+  slot USER-FIRST (BYOK), matching the text slot and the design-agent
+  route — a user's own vision provider serves their critiques.
+- **Shared validation (now EXACT):** `validateBrief` enforces strict
+  normalized equality for required texts — appended words,
+  re-capitalization, altered punctuation and missing spaces are
+  rejections, not matches. The agent loop's done-gate fires for
+  edit-mode runs that carry a brief (the continuation case), and the
+  chat agent reads the AUTHORITATIVE database brief (the design
+  context carries `designId`), so a client post cannot tamper with
+  what a run is gated on.
+- **Shared editing workflow:** DesignAgent Apply sets the design's
+  brief and queues the pending contract (persisted + verified by the
+  next save) so natural-language refinement of the same design keeps
+  the contract, the context and full editability (the same
+  `applyDesignAction` executor).
+
+### Changed — ONE AI surface (the consolidation)
+
+- The six AI-branded apps (chat copilot, design agent, Magic Write,
+  AI image generator, AI design plan, AI theme) are now ONE **Canvix
+  AI** app with five mode tabs — Chat / Generate / Write / Image /
+  Theme (`UnifiedAIApp.tsx`; the tab contents are the original,
+  unchanged app components). The AI design plan PANEL is retired —
+  its describe → review → apply flow IS the Generate tab; the
+  `/api/ai/plan` route remains available as an API.
+
+## [0.31.0] — 2026-11-25
+
+> **Version reconciliation, stated not papered over:** this is the first
+> tagged release since v0.23.1 (2026-11-13). The 75 commits it carries
+> were developed under interim labels the tags never followed — the
+> changelog recorded v0.24–v0.29.5, `package.json` sat at 0.29.1, and the
+> DesignAgent work landed under `v0.31` labels. This tag reconciles all
+> frames at **0.31.0** (the era label the code already uses); nothing
+> between 0.23.1 and 0.31.0 was ever published, and tags follow
+> `RELEASE-CHECKLIST.md`, not the changelog's working labels. The Word
+> Cloud plugin's `engines.canvix` ceiling is bumped to `<0.32.0` in this
+> release — the first-party consistency suite
+> (`src/lib/plugins/firstparty.test.ts`) proves the shipped bundle
+> validates against this exact host build.
+
+### Security — stored XSS via `/api/media` closed (CWE-79)
+
+- **Unauthenticated stored XSS through uploaded SVG served inline from the
+  media store** (CWE-79; reporter-assessed CVSS v3.1 6.1
+  `AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N`) — closed by `fde7f25` with four
+  layers: an **exact MIME allowlist** at upload init (SVG/HTML/XML
+  structurally rejected, no prefix matching), **magic-byte verification**
+  at finalize (the bytes must prove the declared type), **ownership
+  enforcement** on append/finalize (flat 404, no existence oracle), and
+  **hardened delivery** — every media response carries `nosniff` plus a
+  sandboxing CSP, and anything the stored bytes cannot prove is served as
+  `application/octet-stream` with `Content-Disposition: attachment`, which
+  also neutralizes media stored before the hardening. Security regression
+  suites replay the original report across all four layers, including the
+  206 Range path and legacy rows. **Reported by hackchang (@hackchang)**
+  (private report, 2026-11-25) — thank you for the clear write-up and the
+  coordinated disclosure. A GitHub Security Advisory and CVE request are in
+  coordinated disclosure with the reporter; identifiers will be linked here
+  once public. Self-hosters on any build between 2026-10-29 and 2026-11-25
+  should update to **v0.31.0** (this release) or later.
+
+### Added — the DesignAgent generation panel (v0.31)
+
+- **The P1 gap from `docs/DESIGN-AGENT-ACCEPTANCE-REPORT.md`, closed: the
+  autonomous design pipeline now has its dedicated user surface**
+  (`2ae7e24`). `DesignAgentApp` (apps/registry) runs the full loop in the
+  editor — prompt → live run view (fixed stage order, elapsed time, stop
+  via the pipeline's abort seam) → **review gate** → Apply. Nothing lands
+  on the canvas unreviewed (the house rule every generative feature
+  obeys): the review gate shows the brief contract (verbatim texts and
+  colors), per-page enable toggles with honest geometry wireframes,
+  brief→spec conformance failures and warnings, and the full run report —
+  stages, model calls, revision rounds, the cycle guard, and each visual
+  pass with what it concluded. A failed run shows its evidence (best
+  attempt pages plus the exact unmet requirements), never a shrug and
+  never a fake pass. **fit-pages** gives every applied page a
+  deterministic canvas fit: the pipeline compiles for the format the
+  brief demanded (e.g. 1080×1350) and the panel uniformly rescales and
+  centers pages onto the design's canvas. 14 new tests (fit-pages
+  invariants + client status mapping). Underneath, the full Phase B arc
+  ships here: the DesignSpec v2 engine (wrap-aware reflow, semantic seed
+  placement), the autonomous pipeline (plan → compile → self-correct →
+  visual-verify, with checks outranking critique and every unavailable
+  seam disclosed rather than faked), BYOK production wiring
+  (`POST /api/ai/design-agent` riding the same provider resolution chain
+  as the shipped design-spec normalizer), and the 22-brief
+  instruction-fidelity benchmark. Gates: tsc clean, eslint clean,
+  1,693/1,693 unit tests, production build clean.
+
+### Added — FOSS United funding application (v0.29.5)
+
+- **Website ownership verification ACTIVATED (2026-11-24):** after the
+  VPS deploy of `52eb8e0`, `https://canvix.app/.well-known/funding-manifest-urls`
+  went live (200, exact manifest-URL body), and the manifest now carries
+  `wellKnown` on the project `webpageUrl` — the claim is no longer
+  withheld. The honesty-guard unit test was flipped to assert its
+  presence, and the validation report records the live verification.
+- **`funding.json` rewritten for the FOSS United project-grant
+  application** (fundingjson.org v1.1.0, schema-validated): four
+  milestone plans in INR — M1 baseline & harness ₹1,30,000 · M2
+  design-output correctness ₹1,20,000 · M3 grounded visual review
+  ₹1,20,000 · M4 community & final report ₹1,30,000 — **₹5,00,000
+  total, one-time, six months**. Corrects the entity email
+  (imseldrith@gmail.com — the manifest previously carried a stale
+  address), points the project `webpageUrl` at https://canvix.app, and
+  replaces the superseded USD 7,000 three-plan draft. The grants
+  directory auto-refreshes from this manifest weekly; no duplicate
+  application is submitted.
+- **`CANVIX-FOSS-UNITED-PROPOSAL.md`** — the complete evidence-based
+  grant proposal (22 sections: capabilities, deployment proof,
+  self-reported adoption labeled as such, budget with the recorded
+  ₹5,40,000 → ₹5,00,000 revision, milestone acceptance criteria,
+  risks, sustainability, reporting commitments).
+- **`FUNDING-SCOPE-MATRIX.md`** — the FOSS United × NLnet × unfunded
+  × shipped allocation ledger proving no hour or deliverable is
+  billed to two funders; funded commits will carry
+  `Grant: FOSSUnited M#` trailers.
+- **`public/.well-known/funding-manifest-urls`** — the cross-domain
+  ownership-verification file for canvix.app (served and verified
+  locally; the manifest's `wellKnown` property is deliberately
+  withheld until the file is live in production).
+- README funding section rewritten (was: "three milestones, USD
+  7,000 total"); the AI-disclosure test-wall figures updated to the
+  current 1,575 unit tests / 39 e2e specs.
+- `docs/FUNDING-VALIDATION.md` and `docs/FUNDING-INQUIRY-DRAFT.md`
+  (validation report + status-inquiry email draft).
+
+### Fixed
+
+- **Agent v0.29.3 — the failed CANVIX poster run, root-caused and
+  fixed end-to-end.** Reproduced from the production transcript (the
+  1080×1080 CANVIX promo prompt, 45 steps / 42 actions, P0 findings
+  after "success"): every class of failure below has a regression
+  test in `src/lib/agent/harness.test.ts` (86 tests total).
+  - `extractBrief` no longer manufactures phantom mandatory strings:
+    "Exact text only: …" produced the fake requirement `only:` (and
+    even a 300pt heading). The unquoted headline pattern now requires
+    a capitalized payload, rejects instruction stopwords ("only",
+    "exactly", …) and cannot cross quotes — the seven user strings
+    are preserved verbatim.
+  - Composite deliverables are contract fields, not decoration:
+    "a realistic editor mockup", "3 feature cards" and "glassmorphism"
+    extract into `requiredFeatures` and validate structurally (native
+    panel with inner elements; N semi-transparent rect+text cards;
+    rgba fills with borders) — the client's brief validation sends
+    element geometry so `validate_brief` checks them against the live
+    canvas.
+  - Structural compliance ≠ rendered compliance: the quality audit
+    computes each text's **effective backdrop** (z-order + rgba
+    compositing — intentional text-on-card layering is preserved, not
+    flagged), reports texts **obscured by opaque shapes above them**,
+    and uses the panel's **client-measured text widths** (canvas
+    measureText) instead of the 0.58×fontSize glyph-average estimate.
+    The page background is the ctx's real field only — never a
+    guessed dominant color.
+  - Required colors used **only as bare decorative strips** (thin
+    bars with nothing on them) are flagged: strips satisfied the
+    color check without being design.
+  - Brief-to-layout planning replaces the reactive add/move/fix
+    loop: `plan_layout` (read-risk pseudo-tool) reserves vertical
+    bands per section before building, the create-mode prompt
+    requires it, and the plan is streamed to the user.
+  - Grounded **vision critique runs BEFORE completion**, not after:
+    the loop asks the panel to screenshot the live canvas (the export
+    pipeline's `captureStage`, via the run bridge), critiques it with
+    the vision slot, feeds P0/P1 findings into ONE bounded correction
+    pass, re-captures and verifies. Unresolved P0 defects force an
+    `INCOMPLETE —` summary ("NOT visually verified"); a capture
+    timeout or unconfigured vision model is DISCLOSED, never silently
+    skipped.
+  - Action acks fail closed: a timed-out apply ack resolves
+    `ok:false` ("the client did NOT confirm the apply") instead of
+    "assumed applied" — the model is no longer told edits landed when
+    nobody confirmed them.
+  - The router no longer misroutes obvious build briefs to discuss:
+    "Create a premium … promo poster for CANVIX … 3 feature cards"
+    triggered the product-discuss guard on the words "canvix" and
+    "feature"; artifact-noun + build-verb + not-a-question now wins.
+  - Completion summaries are grounded: the document name (e.g.
+    "Music Festival") is declared a file name, not the deliverable;
+    the prompt separates "element exists" from "text is readable",
+    and the verification line reports brief/audit/vision outcomes
+    separately.
+  - File-configured providers no longer 401: `makeClient` dropped the
+    config-file's companion headers (X-Token / X-User-Id / X-Chat-Id),
+    so every provider resolved from `.z-ai-config` failed with
+    "missing X-Token header" the moment env pins were absent.
+
+  - v0.29.4 — chitchat can never start a build: greetings ("hi",
+    "thanks!", "ok cool"…) route to discuss with high confidence and
+    never reach the model router, where a provider with a bias could
+    invent a build task (and a canned aesthetic) out of pure
+    conversation. Real build briefs still route to create.
+  - v0.29.4 — three new design skills installed (research-grounded,
+    original text): **Glassmorphism & Layered Surfaces** (rgba fill +
+    visible border on the same native element, contrast checked
+    against the composited backdrop — NN/g and Axess Lab guidance),
+    **Realistic Product Mockups** (window chrome + toolbar + sidebar +
+    content as an 8–15-element native composite — one empty rectangle
+    is a placeholder, not a mockup), and **Visual Accessibility**
+    (WCAG floors, minimum type sizes, never meaning by color alone).
+    The failed CANVIX prompt now selects poster + glassmorphism +
+    mockups skills automatically.
+  - v0.29.4 — the system prompt now pins grounding and
+    verify-then-stop rules: the element list IS the live canvas
+    (never assume empty, never re-create, never invent imagery the
+    user did not ask for), and done is only allowed after the checks
+    actually ran — a check that cannot run is disclosed, not claimed.
+
+
+
+### Added
+
+- **BYO-MCP — personal MCP tokens (v0.25)** — the MCP endpoint now has a
+  second auth rail that needs zero operator setup: any signed-in user
+  mints an API key with the new **`mcp`** scope (Settings → Profile &
+  AI keys, or one click on the dashboard's *AI agents (MCP)* card) and
+  uses that `cvx_…` token as the Bearer on `POST /api/mcp`. The token
+  rides the existing API-key machinery — sha256-stored, shown exactly
+  once, revocable, and `'all'`-scoped keys age forward automatically.
+  Security footprint mirrors the v1 REST rail exactly: user-token tools
+  see and modify **only the owner's designs** (every `getDesign` read
+  is scoped, `saveDesign` re-checks ownership at the DB via
+  `updateMany` so an id-swap between load and save can never leak a
+  write, `search_designs` filters by owner, `create_design`/
+  `generate_design` attribute new designs to the owner, and the
+  anonymous commons is invisible — a foreign design is a flat
+  not-found, no enumeration). AI tools are BYOK-aware on the user
+  rail: `generate_design` and `vision_ground` resolve the **owner's
+  saved providers first** (`getClientForSlotForUser`), so agent work
+  pays with the user's keys — the operator's AI is never consumed —
+  and `get_capabilities`/`initialize` honestly describe the rail and
+  scoping. The operator token (`CANVIX_MCP_TOKEN`) is unchanged:
+  unscoped, historical behaviour, same endpoint. The dashboard card
+  now shows both paths (personal token recommended; server token for
+  self-hosters) and `OPTIONS /api/mcp` reports `user-tokens` when no
+  operator token exists. Tests: 20 new unit tests
+  (`src/lib/mcp/byo-mcp.test.ts` — auth matrix, scope parsing, tool
+  isolation, rail honesty) + e2e `tests/e2e/byo-mcp.spec.ts`
+  (create → initialize → scoped search/get → scope-missing rejection →
+  revocation) — full suite 1465 green.
+
+- **Docker self-hosting (WP1: deployment & API trust)** — the
+  one-command self-host the roadmap promised: `cp
+  .env.docker.example .env`, set `POSTGRES_PASSWORD`, `docker
+  compose up -d` → Canvix + Postgres 17, app on :3000, migrations
+  applied automatically on boot, the 366-template library syncing
+  itself from code on first boot (no seed step, no Node toolchain,
+  no host build). The image is a three-stage build
+  (`deps → builder → runner`) around the same `.next/standalone`
+  artifact every self-hosted Node deploy already uses — Docker is
+  just another consumer of it. The runner stays non-root (uid 1001)
+  with dumb-init PID 1 (`docker stop` drains in-flight requests) and
+  carries exactly one native binary: the Prisma schema-engine, in an
+  isolated `/opt/migrate` toolchain the entrypoint uses for
+  migrate-on-boot (the app itself is rust-free — engineType="client"
+  compiles queries to WASM at runtime). Two Docker-specific traps
+  handled and documented: `HOSTNAME` injection (the standalone
+  server binds `process.env.HOSTNAME || 0.0.0.0` — the container id
+  would kill it) and db-url.ts's TLS-forcing for non-localhost
+  hosts (the compose URL pins `?sslmode=disable` for the in-network
+  `db` hostname). The migrate toolchain carries the same `effect`
+  override as the app (Dependabot #9) with an install-time assertion
+  — a vulnerable effect in the image is a build error, not a silent
+  regression. Pre-migration databases (tables, no history)
+  auto-baseline against `0001_init`, ported from db-setup.sh's
+  documented recovery. `CANVIX_RUN_MIGRATIONS=0` opts out for
+  multi-replica deploys where a separate job owns migrations. CI
+  gains a **docker job on every PR**: build the image, compose up,
+  assert `/api/health` fully green (migrated + seeded — proving
+  migrate-on-boot and the template sync), register an account
+  through the real route (scrypt + session round-trip), landing
+  200, down. Local daemon-free verification:
+  `scripts/test-migrate-toolchain.sh`. Full operator guide:
+  `docs/DOCKER.md`.
+- **REST API + scoped API keys (Wave 6 core)** — the `/api/v1` REST
+  rail. Users create `cvx_…` bearer keys in Settings → Profile & AI
+  keys → API keys: pick a label and scopes (`designs:read`,
+  `designs:write` reserved, `all` sugar), and the raw key is shown
+  exactly once — only its SHA-256 is stored (same shape as sessions:
+  a DB leak never yields usable keys). v1 surface: `GET
+  /api/v1/designs` (keyset-paginated, 60/page) and `GET
+  /api/v1/designs/[id]` — both owner-scoped, deliberately narrower
+  than the browser dashboard (no ownerless shared designs to machine
+  credentials; foreign ids are a flat 404). Revocation is a
+  timestamp, so 401s distinguish `revoked_key` / `expired_key` /
+  `invalid_key`, and 403 says `insufficient_scope` — errors are the
+  automation contract. Key creation is same-origin, rate-limited
+  (10/h/IP) and capped at 20 active keys. Full documentation in
+  `docs/API.md`. Unit suite (16 cases: token entropy, scope parsing
+  — unknown scopes never silently widened — and the full auth
+  matrix) + e2e lifecycle (create → use → revoke through the real
+  UI and API). Dev note: the e2e caught that Prisma `findUnique`
+  does not return relations by default — the auth lookup missed
+  `include: { user: true }` and every valid key 401'd
+  "owner no longer exists"; fixed and locked in.
+- **Admin: video-slot callout (roadmap §5.7)** — the Logs view's
+  slot strip now explains, when any slot is wired but video is not,
+  that video generation is code-complete but provider-dependent:
+  wire a text-to-video provider on the AI & models page to switch
+  it on — nothing is broken.
+- **Admin: Logs view e2e coverage** — `/admin/logs` (the "why did
+  the AI feature fail" page) had zero e2e coverage since v0.16.3;
+  the new spec proves denial for plain accounts, seeded AIUsage
+  rows surfacing with status chips and scrubbed reasons, the
+  errors-only filter, and the counts strip.
+- **Auto version snapshots before destructive ops (D5)** — the five
+  operations that can discard large amounts of work in one click
+  (template apply, Magic Resize, Translate, Magic Layers page-replace,
+  page delete) now save a version snapshot of the pre-op state first.
+  The snapshot appears in Version history with an **auto** chip and a
+  label naming the incoming operation ("Auto — before page delete").
+  Design notes: a 60-second same-reason throttle keeps a user clicking
+  through template previews from evicting five slots; when the
+  30-slot list overflows, the OLDEST auto snapshot is evicted first —
+  a manual snapshot is never dropped to make room for one (an
+  all-manual list keeps the original 30-most-recent cut). Restoring
+  an auto snapshot works exactly like a manual one. Unit suite covers
+  all five seams, the throttle and both prune paths; e2e proves the
+  page-delete loop through the real editor (delete → chip visible →
+  restore brings the page back).
+- **Admin: BYOK adoption stat** — the console overview now answers
+  "how many users added their own API keys": a new **Own API keys**
+  stat card (distinct accounts with ≥1 `UserAIProvider` row, key
+  count, how many of the five capability slots user keys cover —
+  the CSV `slots` column parsed per-slot in SQL). Aggregate-only:
+  no usernames ride along. `/api/admin/overview` gains a matching
+  `byok` block.
+- **WebP export** (Wave 5 remainder, roadmap §4.3) — the fourth raster
+  format in the export dialog, riding the browser-native encoder (zero
+  new dependencies, the §8 discipline): the format card is
+  feature-detected per browser and hidden where the canvas can't encode
+  WebP — Safari accepts `image/webp` in `toDataURL()` and then silently
+  returns PNG bytes, so the card never appears there, and a
+  post-capture guard refuses to save mislabelled PNG bytes under a
+  `.webp` name even if the probe is bypassed. Full parity with the
+  PNG/JPG raster path: 1× / 2× / 3× detail, current page or
+  all-pages-per-file. Verified by a unit suite (probe honesty, PNG
+  fallback, fail-closed encoder) and a Playwright spec (magic bytes,
+  all-pages suffixes, card-hidden-under-stubbed-Safari).
+- **Fixed: export dialog clipping on short viewports** — the option
+  sets for GIF/PPTX made the dialog taller than a 720p screen with no
+  scroll, leaving the download button unreachable (a pre-existing clip
+  the new format card pushed over the edge). The dialog now caps at
+  `calc(100vh-4rem)` and scrolls its options internally.
+- **NLnet application trust layer** — the repository now matches the
+  NLnet proposal (deadline 2027-01-03):
+  - `README.md` gains a dedicated **"AI & Development Disclosure"**
+    section (NLnet policy v2.0 requires prior AI-generated code to be
+    disclosed publicly in the repo): historical development v0.1–v0.23.2
+    (AI-assisted rapid prototyping, all output human-reviewed, gated by
+    1,411 unit tests + 32 e2e specs) and the grant-funded standard —
+    WP1–WP5 milestones human-authored, AI tools restricted to read-only
+    review/flaw detection, with a `Grant: NLnet WP#` commit-trailer
+    convention (AI review assistance, where used, is noted in the
+    commit body — never as a co-author) so the human/assist boundary
+    stays auditable. Linked from the canvix.app landing footer ("AI
+    Disclosure").
+  - `RELEASE-CHECKLIST.md` (root) — the four-step release discipline
+    from the roadmap's E9: bump host version → update the Word Cloud
+    plugin `engines` ceiling → sweep for untracked route files (the
+    `.gitignore` casualty, with the exact audit loop) → run the full
+    CI wall and verify on the live deployment. Cross-linked from
+    CONTRIBUTING.md and ROADMAP.md §5.
+  - `ROADMAP.md` — status line to v0.23.2 / 1,411 tests; the v0.23.2
+    row in the shipped map; §3 rewritten as **"The NLnet grant track
+    (WP1–WP5) — the active priority order"** (WP1 Docker/compose +
+    scoped API keys, WP2 Postgres LISTEN/NOTIFY collab fan-out +
+    op-level undo, WP3 mobile/touch editing, WP4 share-link roles +
+    `.canvix` portable bundle, WP5 v1.0 quality gate + removing the
+    vendor-locked `z-ai-web-dev-sdk`), each mapped to the epics it
+    absorbs; §6 recommended order reframed as the unfunded expression
+    of the same sequence.
+
+- **GenAI-policy alignment refinement** — scope aligned with NLnet's
+  published policy v2.0 and GenAI FAQ (verified 2026-11-14):
+  - README disclosure: policy link fixed (the old `nlnet.nl/policy/`
+    path 404s; correct URL is
+    `nlnet.nl/foundation/policies/generativeAI`), and the grant-standard
+    paragraph now states the exact boundary — read-only review of
+    human-authored code and tests (defects, security issues,
+    test-coverage gaps); AI may recommend additional test scenarios,
+    but all test cases, code, fixes and documentation are independently
+    human-authored; zero AI development in the funded scope; €0 for AI
+    subscriptions/credits (non-reimbursable).
+  - ROADMAP WP5 rescoped to **"v1.0 quality gate"**: funded scope =
+    S1–S4 stabilization only (CI perf budgets, WCAG a11y audit,
+    self-hoster handbook, 1.0 definition pass). The vendor SDK and any
+    replacement client are entirely outside the funded scope (FAQ: AI
+    connectors stay out of funded work) — see the corrections under
+    "Changed" below for the precise code-level picture
+    (`src/lib/ai/provider.ts` constructs every AI client, BYOK
+    included). §3 sequencing note, §5 item 1 and §6 updated to match.
+  - WP2/WP4 language grounded in shipped work: WP2 builds on the HLC
+    LWW merge + deletion tombstones of v0.10.0; WP4 notes vector-text
+    PDF (v0.15.3) and native editable PPTX (v0.21.0) as the shipped
+    export track record the `.canvix` open format extends.
+
+### Changed
+
+- **Funding-boundary corrections, verified against code and policy**
+  (2026-11-15; follow-up to the alignment commit above):
+  - **BYOK scope claim fixed.** The previous entry said the BYOK rail
+    is "SDK-free"; wrong. `src/lib/ai/byok.ts` stores and resolves
+    per-user credentials, but every client — instance slots and BYOK
+    alike — is constructed by `makeClient()` in
+    `src/lib/ai/provider.ts` via `z-ai-web-dev-sdk`. The vendor SDK
+    spans every AI request today (ROADMAP §3 context note + §5 item 1
+    now state this precisely).
+  - **SDK removal moved out of the funded scope.** Removing the SDK
+    means writing the direct OpenAI-compatible client — that *is* AI
+    connector work, and the GenAI FAQ keeps connectors outside funded
+    work; funding the removal while leaving the replacement unfunded
+    was an impossible split. WP5 is now the pure S1–S4 quality gate
+    (~60 h); the whole provider track (removal + adapter, ~65 h)
+    rides unfunded. README disclosure updated to match.
+  - **Workstation hardware line removed (€1,200 → €0).** NLnet's
+    external-spending policy: "NLnet does not allocate grant money to
+    basic operational IT cost, such as regular laptops,
+    desktops/workstations, or mobile phones." The request is now
+    labour-only.
+  - **WP3 refocused (~100 h → ~60 h)** on accessible touch/pointer
+    semantics (WCAG pointer-target minimums) and responsive layout
+    verification; deep gesture polish stays on the project's own
+    cadence. Revised funded total: **420 h ≈ €12,600 at €30/h
+    cost-recovery (~21 weeks at 20 h/week)**, hardware €0.
+
+## [0.23.2] — 2026-11-13
+
+### Fixed
+
+- **Admin console audit (2026-11-19)** — a full sweep of all five
+  console pages (zero runtime errors: console, page, HTTP) found and
+  fixed three defects:
+  - the **Model slots** card's chip read `X/4 wired` with five slots
+    configured — the v0.19 video slot never reached the hardcoded
+    denominator, so a fully-wired instance displayed "5/4 wired".
+    The chip now counts from the slot list itself.
+  - the overview's **AI providers** card counted *stored* slot
+    bindings, not slots that actually *resolve* — a stale binding
+    (provider removed from the list) overstated the wiring, and
+    `providersSummary()` now resolves each of the five slots before
+    counting.
+  - the **user search** lowercased the query while the database
+    `contains` stayed case-sensitive, so any username stored with
+    uppercase letters was unfindable in any case. Registration
+    lowercases usernames, so this mostly bit instances with seeded
+    or imported rows — the search is now genuinely case-insensitive
+    (`mode: 'insensitive'`), and `docs/ADMIN.md` no longer claims
+    "usernames are stored lowercase" as the reason it worked.
+  Verified by a new regression spec (`admin-audit-regressions.spec.ts`:
+  mixed-case search in both cases, the BYOK block, the 5-slot chip)
+  and the existing 7-test admin suite.
+- **"Test video generation" answered "Unknown slot"** — the video
+  slot joined `SLOT_ENDPOINT` and the probe set. The admin console's
+  per-slot Test buttons (v0.16.3 A3) guard against a slot map that
+  predates the video slot (v0.19 Wave 4): clicking *Test video
+  generation* on a provider pinned to `video` (e.g. VibesAI ·
+  vibes-video) answered 400 "Unknown slot — use text, vision, image
+  or imageEdit" — the slot saved and resolved fine (v0.23.1), the
+  Videos panel generated fine, but the one button that exists to
+  verify the provider before trusting it refused to run. The fix
+  teaches the whole admin surface the fifth slot, which shipped in
+  v0.19 and was never added to any v0.16-era list:
+  - `src/lib/ai/probe.ts` — `video: 'POST {base}/videos/generations'`
+    joins `SLOT_ENDPOINT`; `probeSlot` gains a video branch that
+    mirrors the feature route's exact transport (`src/app/api/ai/
+    video/route.ts`): raw `fetch` (the SDK has no video surface),
+    the Sora-style `POST /videos/generations` tried first, the z-ai
+    internal `POST /video/generation` only when that 404s, companion
+    auth headers (`ResolvedSlot.headers` — the z-ai X-Token dialect)
+    riding along. Zero-cost posture (the imageEdit philosophy): a
+    4xx validation rejection PROVES the endpoint exists without
+    spending a generation; a 2xx is the full-path verdict; both-404
+    is a not-served verdict that names the fix.
+  - `src/app/api/admin/config/ai-test/route.ts` — the guard message
+    lists video; the `resolveSlot` cast types against `AI_SLOTS`
+    (the one source of truth) instead of a hand-rolled four-literal
+    union; the probe target carries the companion headers.
+  - **The admin Logs view learned the slot too** (the sibling gap
+    found while fixing the first): the video feature route has
+    written `recordUsage('video', …)` rows since v0.19, but they
+    were invisible — `LOG_FEATURES` (filter validation + per-feature
+    counters) and the route's `SLOT_ORDER` (the slot cards) predated
+    the slot, so video rows rendered but could not be filtered and
+    the video slot had no card. Both lists, and the Logs UI's label
+    maps + feature chips, now include video.
+  - 9 regression tests: the seven video-probe verdicts (200 w/ task
+    id, 4xx-proves-reachable, Sora-404 → z-ai fallthrough, both-404,
+    401, companion headers, network failure) and the logs pair
+    (video filterable, video counted). Full suite 1411/1411,
+    `tsc --noEmit` + `eslint` clean.
+
+## [0.23.1] — 2026-11-13
+
+### Added
+
+- **Profile page + bring your own key** (v0.23): every signed-in user
+  gets a profile dialog (dashboard → account menu → *Profile & AI keys*)
+  with their account card and their own AI providers. A user-saved key
+  answers its capability slots **before** the instance-wide chain —
+  per-user BYOK without touching the operator's quota:
+  - new `UserAIProvider` model (migration `0012_user_ai_providers_byok`):
+    label, base URL, write-only API key, slots (`text`/`vision`/`image`/
+    `imageEdit`/`video`), optional per-slot model ids
+  - `src/lib/ai/byok.ts` — validation (reuses the admin table's rules),
+    masked listing, per-slot resolution; `provider.ts` gained
+    `resolveSlotForUser` and `withProvider` now resolves the session
+    user's slots first (anonymous path unchanged)
+  - `/api/profile/ai-providers` (GET/POST/PUT/DELETE) + `/test` —
+    session-scoped, same-origin, rate-limited; keys are never returned
+  - `/api/ai/capabilities` is user-aware: the editor enables exactly
+    the features the signed-in user can run on their own keys
+  - 17 new tests (validators, slot precedence, fallback parity);
+    full suite 1401/1401
+
+### Security
+
+- **All 8 Dependabot alerts fixed and auto-closed** (verified `fixed`
+  on the security tab): sharp 0.35.5 (librsvg/libheif/libvips CVEs),
+  zod 4.6.7, deepmerge-ts 8.0.2, minimatch 11.0.8, glob 14.0.5/14.0.6 —
+  `npm audit` reports **0 vulnerabilities**
+- `.github/dependabot.yml` — weekly grouped version updates (npm +
+  GitHub Actions) with per-advisory security PRs, so alerts never sit
+  unscanned again (the 2026-11 wave sat open for 29h before a rescan
+  poke)
+
+## [0.22.1] — 2026-11-12
+
+### Added
+
+- **The trust layer** (grant-application readiness — FOSS United,
+  GitHub Secure OSS Fund, Fal.ai, Cloudflare, Emergent Ventures):
+  - `SECURITY.md` — private vulnerability disclosure to the maintainer
+    (no public issues), scope, safe-harbor rules, response timelines,
+    and the hardening map reporters can lean on (headers/CSP, rate
+    limits, SSRF guards, MCP hardening, the v0.13 plugin sandbox).
+  - `GOVERNANCE.md` — the governance model stated plainly: solo
+    maintainer / BDFL (Ashiq Hussain Mir), a decision table, the
+    contribution bar, the values the project answers to (free forever,
+    MIT, self-hosting first-class, privacy by architecture), and a
+    bus-factor succession plan.
+  - `CODE_OF_CONDUCT.md` — Contributor Covenant 2.1.
+  - `funding.json` — a fundingjson.org v1.1.0 manifest (schema-
+    validated) declaring the $7,000 full-time-development runway:
+    final-year tuition ($4,000), local hardware upgrade ($2,000), and
+    living expenses for the push to v1.0 ($1,000). Payment channel is
+    a placeholder pending the funding organization.
+  - README: the AI capability-slot architecture made explicit — the
+    **text / vision / image / video** slots, per-slot provider
+    resolution, and the plug-and-play path from an experimental setup
+    to official enterprise keys (Fal.ai, Cloudflare Workers AI). The
+    local-vs-provider table's exports row now lists PPTX and GIF.
+
+### Fixed
+
+- **All 7 open Dependabot alerts closed** (dependency security wave):
+  - `sharp` ^0.34.3 → ^0.35.5 — clears the librsvg CVE-2026-96889,
+    libheif, and libvips advisories (GHSA-wq5f-xc86-pv6w,
+    GHSA-rgj7-g3m4-5g8c, GHSA-f88m-g3jw-g9cj); the tree now runs one
+    sharp (0.35.5, libvips 8.18.7) instead of three. The MCP PNG
+    export loader gained a one-line type fix for sharp 0.35's dual
+    package types.
+  - `zod` under `@imgly/background-removal` → ^4.6.7 via npm override
+    (GHSA-mrhx-c7xc-m3w5) — the library's dist bundles zod inline, so
+    the override only satisfies its manifest; the app's own zod was
+    already 4.6.7.
+  - `minimatch` ^10.2.2 → ^11.0.8 via spec-qualified override
+    (GHSA-g3hv-75wg-m249); eslint's out-of-range 3.1.5 is untouched.
+  - `glob` under `@node-minify/core`: pinned 10.3.3 → ^14.0.5
+    (GHSA-5j98-mcp5-4vw2), which also lifts its minimatch to 11.
+  - `deepmerge-ts` under `@prisma/config` → ^8.0.2
+    (GHSA-ggr8-5vv4-36mx).
+  - Verified end-to-end on the new tree: `tsc --noEmit`, `eslint`,
+    1384/1384 vitest, `next build` — all green.
+
+## [0.22.0] — 2026-11-11
+
+### Added
+
+- **The real sticker library — 126 authored vector stickers in 11 packs**
+  (user request; the starter set was 40 emoji). `src/lib/stickers/`
+  ships hand-authored SVG packs — Faces (12), Hands (10), Hearts (12),
+  Stars & Sparkles (12), Celebrate (12), Business (12), Arrows & Marks
+  (12), Nature (12), Food & Drink (12), Frames & Badges (10), Travel
+  (10) — one house style (ink `#2D2A32`, round joins, the eight-colour
+  palette, one glossy highlight), each a self-contained `viewBox 0 0
+  120 120` document with no external refs.
+  - New `StickerElement.svg`/`stickerId`/`alt` fields: vector stickers
+    are native sticker elements; emoji stickers are unchanged (text
+    path, PPTX-native runs, back-compat with every saved document).
+  - Render paths, all verified: canvas draws the SVG as a Konva.Image
+    via the shared data-URL image cache (`lib/sticker-image.ts`);
+    video/GIF/PNG exports go through `collectImages` →
+    `buildKonvaNode` (the preload cap rose 60 → 150 for sticker-heavy
+    decks); SVG export nests the authored markup inline (vector out,
+    the plugin-SVG pattern); PDF rides its existing raster strip;
+    PPTX raster-embeds through the charts/tables fallback — emoji stay
+    editable text.
+  - The Stickers app is rebuilt: pack chips, whole-library search
+    (names + keywords, AND semantics), per-pack grids, the emoji quick
+    set preserved, and an honest footer count. The Elements panel's
+    Stickers tab gains a featured-per-pack teaser row and a launcher
+    into the full library. Landing stats strip: new "160+ stickers".
+  - Inserted stickers seed `alt` with the library name (Wave 4
+    accessibility parity) and carry `stickerId` provenance.
+  - Tests: 16 new unit tests (library contract — valid self-contained
+    SVG, unique ids, palette discipline, <4 KB each, search behaviour,
+    data-URL encoding) and a 3-spec e2e suite (`sticker-packs.spec.ts`)
+    whose pixel proof exports a PNG of a red-heart sticker page and
+    asserts saturated red inside the sticker box and white outside.
+    1362 unit tests (+16).
+- **Image-tools engine preference — provider by default, this device as
+  the option** (user request). The BG remover and Upscale popovers now
+  carry an engine toggle, persisted per browser
+  (`canvix.image-tools.engine`, new `lib/image-tools-engine.ts`):
+  - **Provider (default)** — the configured image-edit AI does the work
+    server-side. BG remover posts `mode:'bg-remove'` (the server prompt
+    existed since v0.4 but the button never used it — the tool was
+    hardwired to the local ONNX model); Upscale posts a new
+    `mode:'upscale'` (AI re-render with restored detail at the
+    provider's supported sizes, only attempted when it adds pixels) and
+    then finishes to the advertised 2×/4× target with the deterministic
+    Lanczos pass (`lanczosResize()`, new in `lib/upscale.ts`).
+  - **This device** — the previous behaviour: ONNX segmentation cut-out
+    (~40 MB model, first use) and pure Lanczos-3.
+  - Honest failure handling: `NO_PROVIDER`/`FEATURE_DISABLED` makes
+    Upscale fall back to the deterministic pass with a toast note, while
+    BG remover explains and asks you to flip the toggle (no surprise
+    40 MB downloads); `SOURCE_NOT_EDITABLE` points at the This-device
+    engine; every other provider error shows its reason inline.
+- e2e: the wave-4 local-tools spec now also pins that the engine toggle
+  exists, defaults to Provider, and that the no-provider fallback really
+  enlarges (8→16px through the designs API) with its honest toast.
+- **AI video goes live — the z-ai dialect beside the Sora one** (user
+  request; `videoGeneration:false` was pure config, but the configured
+  provider speaks a different contract than the Sora-style one the
+  route implemented). `src/app/api/ai/video/route.ts` now speaks both:
+  - Sora: `POST /videos/generations` → `GET …/:id` → `GET …/:id/content`.
+    z-ai: `POST /video/generation` → `GET /async-result?id=…` (MP4 at a
+    plain CDN url inside `video_result`). Dialect choice happens at
+    create time — Sora first (deployed providers unchanged), z-ai when
+    that path 404s — remembered statelessly by prefixing the task id
+    with `z:`; every later poll and the content proxy routes on it. No
+    server memory, no sticky sessions. The z-ai content proxy re-polls
+    the async result and streams the CDN url through our origin
+    (same-origin MP4, no CORS, no expiring links).
+  - The provider stack learns companion auth headers (`slot.headers`,
+    `providerHeaders(slot)` merged into every direct fetch) — the z-ai
+    async-result endpoint demands `X-Token` (401 without it).
+    `normalizeVideoStatus` understands both envelopes; the `z:` prefix
+    is preserved on proxy URLs so the video element src keeps routing.
+  - Verified LIVE end-to-end (`scripts/verify-video-live.ts`, dev
+    provider): capabilities `videoGeneration:true` → POST → z:-prefixed
+    task → 28 polls → 4.68 MB MP4 through the same-origin proxy
+    (ftypisom magic), 145 s total. +4 unit tests (z-ai envelope
+    mapping).
+- **The PPTX limits wave — fonts embed, animations/transitions/SFX
+  carry, re-wrap safety** (user request; closes the three honest
+  limits `docs/PPTX-EXPORT.md` carried):
+  - **Text re-wrap safety**: every text body now carries a bare
+    `<a:normAutofit/>` — when PowerPoint's line engine wraps
+    differently and overflows the shape, it shrinks the text instead
+    of spilling it out; when our engine already auto-fit, the measured
+    `fontScale` rides along.
+  - **Font embedding**: document text faces resolve through the SAME
+    collector + font ladder the PDF exporter uses
+    (`collectTextFaces` → `resolveFontFaces`), ride as
+    `ppt/fonts/fontN.fntdata` + `embeddedFontLst`, wired through
+    `ppt/_rels/presentation.xml.rels` (font rel ids can't collide with
+    slide/master ids). Failure degrades to the pre-v0.22 behaviour —
+    typefaces referenced by family, viewer substitutes — and
+    `fontsEmbedded: 0` in the export result is the honest signal.
+  - **Transitions**: fade native (`p:fade`), slide directional
+    (`p:push dir`), morph → fade (the documented nearest-universal —
+    PowerPoint's own Morph needs object-matching extensions), speeds
+    mapped from durations.
+  - **Entrance animations** ride the `p:timing` tree as ONE click
+    group (our present-mode semantics: one advance, then the sequence
+    plays itself): first element `clickEffect`, the rest `withEffect`
+    at their delays. fade/rise → Fade entrance; pan/wipe → Wipe
+    (directional filter); zoom/pop → Fade (the documented
+    approximation — hand-built Zoom trees repair-prompt); rotate/
+    breathe (emphasis/loops) are dropped, documented, never silently
+    mangled. `+ transitions, sounds, animated, fontsEmbedded` in the
+    result toast's data.
+  - **Page SFX** embed as `media/sfxN.wav` (fetched once per id, the
+    media-bag posture) and wire into the transition sound slot
+    (`p:sndAc`/`p:stSnd`) through an audio relationship on the slide.
+  - Tested: 12 new unit tests (autofit presence, transition XML +
+    schema position, the timing tree — click group, delays, wipe
+    filters, rotate dropped honestly — SFX embedding, media
+    placement); a v0.22 e2e case asserts the whole package
+    (transition + timing + `embeddedFontLst` + fntdata + media
+    placement) and does the LibreOffice round-trip; a node
+    round-trip script exercises the full feature set through
+    `soffice --convert-to pdf` with pixel checks.
+- **SFX fire in video export** (closes the last documented Sound-wave
+  gap — "video export does not fire sfxId triggers in v1"):
+  `buildSfxCues` (new, pure) maps the present-mode triggers onto the
+  recorder's timeline — the incoming page's transition SFX when the
+  transition into it begins (page 0 at t=0), element SFX when the
+  page-local animation clock crosses each delay, same-id retriggers
+  within 60 ms collapsed (the player's guard). Sounds decode once per
+  id through the export's own AudioContext and schedule as one-shot
+  `AudioBufferSource`s on the audio clock, paired with the frame
+  loop's wall clock. SFX count as timeline audio for the engine
+  choice (`hasSfxCues` in `VideoEngineInputs`, the dialog mirrors
+  it): a design with cues but no page audio rides the audio-muxing
+  MediaRecorder instead of the silent WebCodecs path. Every step
+  guarded — a failed fetch/decode drops that one sound, never the
+  export; formats without an audio track (GIF, WebCodecs WebM) still
+  carry no sound (documented in `docs/SOUND.md`). +12 unit tests
+  (cue semantics, retrigger collapse, engine matrix).
+
+### Fixed
+
+- **The Word Cloud plugin refused to install on v0.22.0 itself** — the
+  release raised the host app to 0.22.0 but left the bundled
+  manifest's `engines.canvix` ceiling at `<0.22.0`, so the first-party
+  rail (correctly) rejected the plugin against its own host — the two
+  `firstparty.test.ts` assertions that pin the shipped bundle to the
+  running build. The range widens to `>=0.13.4 <0.23.0` for this
+  minor series.
+- **PPTX media parts landed at the package root** — the slide rels
+  say `../media/imageN.png` (relative to `ppt/slides/_rels/`), which
+  resolves to `ppt/media/…`, but the writer placed parts at the zip
+  root: every image AND sound in an exported PPTX was a broken
+  reference. Parts now land under `ppt/media/` (asserted by unit +
+  e2e + the round-trip script).
+- **`collectTextFaces` crashed on pre-series-chart documents** —
+  documents saved before the series/labels chart shape (and hostile
+  hand-built ones) have neither field; the face walk now skips them
+  instead of throwing during PDF/PPTX export.
+- **`loadImage` crashed the export in node** (SSR pass / unit tests
+  have no `Image` constructor): a missing bitmap now degrades to the
+  placeholder paths instead of rejecting the whole export.
+- **Landing-page counts told the v0.1.0 story** — the stats strip still
+  advertised "15 fonts bundled / 11 starter templates" and the typography
+  card "15 hand-picked Google Fonts" while the shipped library is 369
+  fonts, 366 templates, 562 offline icons (+ the Iconify proxy) and 48
+  illustrations. The strip now reads 369 fonts · 366 templates · 562+
+  icons (the "0 watermarks" promise moved out of the strip — it already
+  lives in the hero badge and the open-source card), and the two feature
+  cards carry the real numbers. `docs/UPGRADING.md`'s "seeds the 110
+  templates" corrected to the 366-template library the same way.
+  `docs/COMPETITIVE-ANALYSIS.md` gains the five-cluster reanalysis table
+  (post-v0.21.0) that this audit produced.
+
+## [0.21.0] — 2026-11-10
+
+Wave 5, first slice — **PPTX export** (roadmap: "Export & Sharing
+Professionalisation"). The presentation story that speaker notes and
+presenter view started in v0.18/v0.19 now reaches the file format
+itself: a design exports as a real PowerPoint package, native
+editable objects and speaker notes included, written entirely in the
+browser with **zero new dependencies** (guide:
+`docs/PPTX-EXPORT.md`). No migration — pure client-side export.
+
+### Added
+
+- **The PPTX writer** (`src/lib/pptx/`): a hand-rolled OPC/ZIP
+  writer (CRC-32, stored + raw-deflated entries through the
+  platform `CompressionStream` — the same primitive the PDF image
+  embedder uses), the OOXML skeleton builders (presentation, master,
+  layout, compact theme, notes master/slides, doc props), and the
+  slide mapper.
+- **Native element mapping**: text (paragraphs, rich-text spans,
+  bullet/numbered lists, RTL, align, line height, letter spacing,
+  auto-fit shrink), rect/roundRect/ellipse/triangle presets,
+  star/polygon as `custGeom` from the SAME `lib/shapes.ts` geometry
+  the canvas/SVG/PDF/video renderers use, lines with dashes and
+  arrowheads, images (PNG embed, JPEG byte-passthrough, corner
+  radius, flips, opacity), emoji stickers, solid + gradient fills,
+  strokes, element opacity, soft shadows, page backgrounds.
+- **Rotation-origin re-base**: Canvix rotates most element types
+  around the box top-left (Konva semantics) while OOXML rotates
+  around the centre — the mapper computes the post-rotation centre
+  and places shapes pixel-identically (ellipse/star/polygon map
+  directly). Unit-tested numerically.
+- **Speaker notes export**: pages with notes get native notes
+  slides + the notes master — the deck presents from PowerPoint
+  with the notes in the presenter view.
+- **Per-page size overrides letterbox** onto the deck size (the
+  video export's fit-and-centre treatment; fonts/strokes/radii/
+  shadows scale to match).
+- **Raster fallback** (the PDF rasterStrip pattern) for charts,
+  tables, embeds, frames, plugin elements, audio/video cards,
+  freehand strokes, curved/effect text and masked/filtered images —
+  at the dialog's detail level.
+- **The Export dialog**: a PPTX format card (editable-slides hint),
+  all-pages toggle parity with PDF, progress + an honest result
+  toast (editable elements · snapshots · notes pages).
+
+### Tested
+
+- 11 new unit tests: CRC-32 known vectors; an INDEPENDENT zip
+  reader (EOCD → central directory → local entries →
+  DecompressionStream) round-trips stored + deflated archives; the
+  package test asserts the full part list, content-type coverage,
+  rels resolution, EMU sizes, hostile-text escaping, the
+  rotation-origin re-base, per-page letterboxing, node-mode raster
+  skipping and the no-pages refusal.
+- Conversion proof: the suite writes a real smoke deck;
+  `scripts/verify-pptx.sh` converts it with headless LibreOffice
+  (the strictest widely-available OOXML parser) and pixel-checks
+  the render (background, ellipse, custGeom star, text, slide 2).
+- `tests/e2e/pptx-export.spec.ts`: export through the dialog,
+  download assertions, the zip cracked open with Python's zipfile —
+  skeleton + heading as a native text run.
+
+## [0.20.0] — 2026-11-10
+
+The Sound wave — closing the audit's Sound gap cluster in full
+(guide + licence manifest: `docs/SOUND.md`). The beat-sync moat had
+no sound source: audio elements, waveform rendering and beat
+detection shipped in v0.11, but there was no way to GET a sound.
+Four features, all riding existing rails (the A4 stock-connector
+architecture, the chunked media store, the v0.11 audio analysis):
+the CC0 library (3.1), the Freesound connector (3.2), voiceover
+recording (3.3) and animation/transition SFX (3.4). **No
+migration** — `ElementAnimation.sfxId`, `PageTransition.sfxId` and
+`AudioElement.credit` ride as additive nullable fields; pre-sound
+documents open unchanged.
+
+### Added
+
+- **Offline sound library — 16 original CC0 sounds.** `public/sfx/`
+  generated by `scripts/gen-sfx-pack.mjs`: pure code synthesis
+  (oscillators, shaped noise, envelopes; deterministic LCG noise so
+  builds are reproducible — no samples, no third-party recordings,
+  the project can actually grant CC0). Four categories (Transitions,
+  Impacts, UI, Musical), mono 16-bit 44.1 kHz, ≤ 1.1 s each.
+  Catalogue `src/lib/assets/sfx-pack.ts` with stable ids; unit tests
+  pin catalogue ↔ files ↔ RIFF headers ↔ durations.
+- **Freesound search — the fourth stock-media connector.**
+  `src/lib/stock-sound.ts` + `POST /api/stock-sound/search` (rate
+  bucket `stocksound:search` 20/min, admin `soundSearch` kill
+  switch, F2b NO_PROVIDER + operator hint) + secret-free
+  `GET /api/stock-sound/available`. **CC0-filtered by default** (the
+  audit's standing requirement; wider licences are an explicit
+  request). Key resolution console-first (Stock media card →
+  `FREESOUND_API_KEY` env), 24 h in-memory response cache,
+  status-only errors, defensive parsing. Inserts download the
+  preview MP3 in the browser, ride the chunked media store and the
+  full audio analysis, and store a durable credit block on
+  `AudioElement.credit` (properties-bar chip — the A4 photo
+  pattern).
+- **Voiceover recording.** The Audio panel's Record button:
+  `getUserMedia` + `MediaRecorder` (Opus/WebM, MP4 on Safari),
+  5-minute cap, live timer; permission denials surface as an honest
+  toast. The recording rides the same insert path — waveform, BPM
+  and beat grid bake in.
+- **Animation + page-transition sound effects.**
+  `ElementAnimation.sfxId` / `PageTransition.sfxId` (additive,
+  nullable): one of the 16 pack sounds, picked in the Animate panel
+  ("Entrance sound" / "Transition sound") with an inline audition
+  button. Playback in Preview/Presenter: element SFX fire on the
+  rAF clock when the animation triggers (at its delay); transition
+  SFX fire when a page appears. `prefers-reduced-motion` mutes
+  everything. Video export does not fire sfxId triggers in v1 —
+  documented, with the autoplay-element workaround stated in the
+  panel.
+- **The Audio rail.** `AudioPanel` in the editor's left rail:
+  library grid (audition + insert), gated Freesound search (the
+  PhotosPanel debounce/race-guard pattern), voiceover recorder, and
+  the uploads pointer. Panel id `audio` through the store/rail/Editor.
+
+### Changed
+
+- **Admin console.** The Stock media card gains the Freesound row
+  (write-only key, Test = one real CC0 probe, Clear) and is renamed
+  "Stock media — Pexels, Pixabay & Freesound"; feature toggles gain
+  the Sound search switch; `/api/ai/capabilities` reports
+  `soundSearch`.
+- **Stock key plumbing generalized** — `StockProviderName` extends
+  to `freesound` through the admin config (validation, stored keys,
+  env fallback), and the stock card's input state became a generic
+  per-provider record.
+
+### Tested
+
+- 21 new unit tests: sfx-pack integrity (ids/files/RIFF/durations),
+  sanitizeAnimation/sanitizePageTransition sfxId acceptance +
+  hostile-id dropping, stock-sound parsing against recorded
+  Freesound shapes (licence mapping, hostile rows dropped, cache,
+  sanitized errors), route invariants (F2b gate, CSRF, happy path,
+  key-never-leaks).
+- `tests/e2e/sound-gated.spec.ts`: the no-key world (available
+  503-gated, hint, capabilities false, rail + 16-sound grid + insert
+  landing an audio element, voiceover surface) and the SFX picker
+  round-trip in the Animate panel.
+
+## [0.19.0] — 2026-11-09
+
+Wave 4 of the consolidation programme — AI Power-Up (roadmap:
+`docs/COMPETITIVE-ANALYSIS.md`, guide: `docs/AI-POWER-UP.md`). Eight
+features on three gradients: **local** image tools that work on any
+image offline, **text-slot** features behind editable review gates, and
+the **video generation slot**. Scoped directly after a live
+verification that vibes.ai-class edit providers only edit images they
+generated themselves (422 `source_image_not_editable` on uploads and
+on re-encoded generations — byte-hash matched), so the universal path
+got local. **No migration this release** — `aiEntId`/`alt` ride as
+additive nullable element fields, slots/features ride the existing
+AppConfig JSON; pre-v0.19 documents open byte-identically.
+
+### Added
+
+- **Local upscaler (Lanczos-3).** "Upscale" on a selected image: 2×/4×
+  with a live target-size preview, output capped at 8192px per side
+  (factor auto-reduces). Separable Lanczos-3 with premultiplied alpha
+  in pure TypeScript (`lib/upscale.ts`) — cut-outs keep clean edges,
+  zero downloads, works offline on any image. Deterministic and
+  unit-pinned.
+- **Brush magic eraser — local pyramid diffusion.** Paint over
+  unwanted objects with an adjustable brush; the region is
+  reconstructed from its surroundings by a clean-room LaMa-style
+  pipeline (`lib/inpaint.ts`): pull-push pyramid over known pixels,
+  boundary-constrained Jacobi diffusion at full resolution, seam
+  feather. Zero model download; works on uploads and stock photos —
+  exactly the images provider-backed erasers refuse.
+- **Agentic planning with an editable review gate.** Apps → AI design
+  plan: describe the design, pick 1–6 pages, and the text-slot model
+  returns a structured plan that NOTHING applies yet. The gate renders
+  page cards with scaled wireframe previews — toggle any page or
+  element, rewrite any copy inline — and Apply builds real editor
+  elements (`lib/design-plan.ts` `planToPages`, the MCP
+  `generate_design` semantics) through one history push. Route
+  `POST /api/ai/plan`; hostile-input-safe normalization (clamped
+  geometry, validated fonts/colors, ≤6 pages × ≤30 elements).
+- **Speaker-notes generation.** "Generate with AI" in the notes
+  popover: the page outline (titles from the largest text, bullets,
+  media summaries — `lib/notes-outline.ts`; the model sees content,
+  never geometry) goes to `POST /api/ai/notes`, the reply renders as
+  one editable textarea per page, Apply writes each page's notes.
+  Route flag `notesGeneration`.
+- **AI theme generation.** Apps → AI theme: a mood prompt returns a
+  role-tagged palette (background/surface/ink/inkSoft/accent/
+  accentSoft) + font pairing from the installed catalog. Preview all
+  six roles, Apply maps them design-wide (`lib/theme.ts` `applyTheme`,
+  pure): backgrounds, text ink, shape accents, lines — images, charts
+  and stickers are never touched. Two WCAG contrast guards (normalize-
+  time ink swap, apply-time per-text flip). One Ctrl+Z reverts.
+  Route `POST /api/ai/theme`, flag `themeGeneration`.
+- **Alt-text generation.** The image toolbar's Alt button: editor +
+  Generate (one vision-slot call, `POST /api/ai/alt-text`) returning a
+  single plain sentence the user reviews/edits before Save stores
+  `ImageElement.alt` — riding autosave/versions/collab, feeding
+  screen-reader landmarks, never burned into exports. Flag `altText`.
+- **Video-generation capability slot.** The fifth slot (`video`),
+  speaking the OpenAI "Sora-style" async shape the VibesAI worker
+  exposes (POST `/videos/generations` → id; poll; `/content` MP4).
+  Videos panel gained a "Generate with AI" card (self-hiding without a
+  provider): prompt → progress-polled generation → preview → Add to
+  design downloads through a same-origin proxy, probes real
+  dimensions + first-frame poster, inserts via the chunked media
+  store. Route `POST|GET /api/ai/video`; starts (3/min) and polls
+  (60/min) rate-limited separately; flag `videoGeneration`; admin
+  console slot row + kill switch.
+- **MCP `vision_ground` (canvas-screenshot vision grounding).** The
+  21st tool: feed a canvas screenshot + page size, get a grounded
+  element inventory — labels, roles, normalized 0..1 bounds AND
+  page-pixel boxes, dominant colors, reading-order description — so
+  agents reason about layout before acting with `update_element` /
+  `add_text`. Pure normalizer in `lib/mcp/vision-ground.ts`;
+  no-provider path points at `get_design_content`.
+
+### Changed
+
+- **AI-edit chains are id-based now.** `/api/ai/image` and
+  `/api/ai/image-edit` forward the provider's `image_ent_id`; the
+  editor stores it on the element (`aiEntId`, additive) and sends it
+  back as `sourceEntId` — edit-of-edit chains survive re-encoding
+  (the byte-hash match does not, verified live). The provider's
+  "only edits its own generations" refusal surfaces as a structured
+  422 `SOURCE_NOT_EDITABLE` whose message points at the local tools
+  that work on any image.
+- **Capabilities surface.** `/api/ai/capabilities` reports
+  `agenticPlanning`, `notesGeneration`, `themeGeneration`, `altText`,
+  `videoGeneration` (provider-gated) and `upscale`, `brushEraser`
+  (local, always on).
+- **Admin console.** Model slots gained the Video generation row
+  (endpoint `videos/generations`); feature toggles gained the five
+  Wave 4 switches. Stored tables merge over the new defaults (on) —
+  the legacy import wires the video slot too.
+
+### Tested
+
+- 1309 unit tests (+54: upscale, inpaint, design-plan, notes-outline,
+  theme, vision-ground, video status normalization, config slot table).
+- `tests/e2e/wave4-ai-powerup.spec.ts`: plan gate (edit + toggle +
+  apply through the designs API), notes review, theme apply with
+  contrast assertions, the REAL local upscaler (8→16px verified in the
+  document), brush-eraser surface, alt-text round-trip, capabilities
+  shape. AI routes mocked at the network layer.
+
+## [0.18.0] — 2026-11-09
+
+Wave 3 of the consolidation programme — editor depth parity (roadmap:
+`docs/COMPETITIVE-ANALYSIS.md`). Eight features across shape geometry,
+text layout, canvas aids, document structure and presenting, with every
+renderer kept in lockstep. **No migration this release** — everything
+rides additive, nullable fields (`sides`, `numPoints`, `innerRatio`,
+`maskShape`, `maskSides`, `maskInnerRatio`, `autoFit`, `listStyle`,
+`direction`, per-page `width`/`height`/`notes`); pre-v0.18 documents
+open byte-identically.
+
+### Added
+
+- **Parametric polygons & stars.** The shape palette gained a Polygons
+  section (hexagon, pentagon, octagon, triangle, square, heptagon,
+  nonagon, decagon, 3–12 sides via the properties bar) and the star is
+  now parametric: 3–16 points with an adjustable spike ratio. One
+  geometry module (`lib/shapes.ts`) generates the vertices in a
+  100×100 authoring box and two documented mappings place them:
+  `stretchPts` for shapes (fills the element box, matching
+  rect/ellipse/triangle) and `scalePts` for masks (the 2 % inset).
+  The Konva canvas, SVG export, vector PDF export and video export all
+  render the identical point arrays.
+- **Image masks — 10 preset shapes + parametric polygon/starburst.**
+  Circle, rounded, arch, triangle, diamond, pentagon, hexagon, star,
+  heart and blob presets plus the two parametric modes, from a Mask
+  picker in the image properties bar with live silhouettes. The clip
+  polygon rides the element (`maskShape`/`maskSides`/`maskInnerRatio`
+  — validated on render, hostile pastes degrade to none), renders via
+  Konva `clipFunc` on the canvas, a `<clipPath>` polygon in SVG, a `W n`
+  vector clip in the PDF and the same clip group in video frames.
+- **Text auto-fit.** Canva-style: shrinks the font so the text fits its
+  box, never grows past the authored size, floor at 6 px. Derived at
+  render time through one binary search (`lib/text-fit.ts`) that every
+  renderer runs against its own measure — the canvas, SVG and PDF
+  agree to the pixel, and the authored `fontSize` is never mutated.
+- **Bullet & numbered lists.** Any text element becomes a list
+  (properties bar → List): every non-empty paragraph is an item with a
+  hanging indent, widest-marker column, Canva-style wrapped
+  continuation lines. Shared layout (`lib/list-text.ts`) drives the
+  canvas, SVG and video renderers; the vector PDF takes the documented
+  raster-strip approximation for v1 (pixel-perfect, not selectable).
+- **RTL & complex scripts.** A direction toggle (LTR/RTL) mirrors the
+  list marker to the right edge and flips the default alignment
+  (explicit centre stays); within-line reordering is the platform text
+  stack's job, as it always was for Arabic/Hebrew content.
+- **Grid overlay + snap to grid.** A zoom-bar toggle draws the grid on
+  the stage (8–160 px cells, page-space so it zooms with the design)
+  with an optional snap that rounds drags to the grid before element
+  alignment. Editor preference only — never document data, never
+  rendered in exports.
+- **Per-page sizes.** Every page can override the design size
+  (properties from the page bar); `pageSize()` in `lib/editor-utils.ts`
+  is the one accessor every consumer goes through — canvas, preview,
+  presenter, thumbnails, SVG, PDF MediaBoxes and video frames each
+  fit-and-centre per page. Absent or absurd values fall back to the
+  design size exactly as before.
+- **Presenter view with speaker notes.** Present with notes from the
+  top bar: the current page large, the next as a thumbnail, live
+  editable speaker notes per page (PageData.notes — never rendered on
+  the canvas or in exports), keyboard navigation and an elapsed timer.
+  The notes panel also lives in the page bar for authoring.
+
+### Changed
+
+- **Boot-time template top-up (operators).** "The template library
+  ships as code" now reconciles itself: on every boot (Node runtime)
+  built-in templates are upserted when the database holds fewer than
+  the library (`src/instrumentation.ts` → `lib/templates/sync.ts`,
+  the same code `npm run db:seed` runs). One COUNT query on a normal
+  boot; new templates appear and nothing is ever deleted. Opt out with
+  `CANVIX_TEMPLATE_SYNC=0`. This also closes the gap where an
+  auto-deploying instance upgraded by `migrate deploy` alone would
+  serve the stale template library (the exact canvix.app v0.17.0
+  rollout: 110 of 366 templates until the next boot).
+- The wordcloud plugin's engine ceiling moved to `<0.19.0`.
+
+### Export parity notes
+
+- **Vector PDF**: polygons, parametric stars, image masks, auto-fit and
+  per-page MediaBoxes are first-class vector paths; list and RTL text
+  ride the existing raster-strip fallback (documented approximation,
+  v1). Auto-fit in the PDF uses the same measure-based binary search as
+  the other renderers.
+- **SVG**: full parity for every Wave 3 feature (clip-path masks, list
+  tspans, `direction="rtl"`, per-page viewBox, derived auto-fit size).
+- **Video**: pages fit-and-centre per page; lists, auto-fit, RTL
+  mirroring, masks and parametric shapes render identically to the
+  canvas.
+
+## [0.17.0] — 2026-11-09
+
+The Wave 2 feature drop from the consolidation programme — the asset &
+template ecosystem (see `docs/COMPETITIVE-ANALYSIS.md` for the roadmap).
+Ten features in one release; re-scoring the Wave 1 matrix after this
+wave is the acceptance bar.
+
+### Added
+
+- **Icon library — 562 offline icons + the Iconify universe online.**
+  The Icons app grew from 12 shapes to a two-source library: a bundled
+  offline pack (extracted from the ISC-licensed lucide-react set at
+  build time by `scripts/gen-icon-pack.mjs`, flattened to editable
+  vector paths in the Canvix 100×100 box — recolour from the properties
+  bar, full export parity in PNG/SVG/vector-PDF) and an online toggle
+  proxying api.iconify.design (`GET /api/icons?q=` search and
+  `?svg=prefix:name` fetch — strictly validated, 30/min rate limit,
+  hard edge caching, inserts as image elements with full colour
+  fidelity). Works offline; the online half degrades gracefully.
+- **Illustration packs — 48 original flat-art pieces.** Six packs
+  (business, people, nature, tech, abstract, festive) authored
+  in-house from primitives (`scripts/gen-illustrations.mjs` — clean
+  room, nothing copied), bundled offline as standalone SVGs, inserted
+  as image elements with search and pack filters.
+- **Font catalog ×5.8 — 63 → 369 families with on-demand loading.**
+  The catalog moved to `lib/fonts/catalog.ts`; the historic 63 stay on
+  the preload link and every other family loads lazily via
+  `ensureFontLoaded` (font dropdown hover/select, document open scan,
+  template preview mounts). Konva stages repaint on font arrival
+  (`canvix:fonts-loaded` broadcast). The dropdown keeps Canva-style
+  search + category pills over the full 369.
+- **Custom font upload.** `POST /api/fonts/custom` (raw bytes,
+  .ttf/.otf/.woff/.woff2, 8 MB cap, session-or-anon attribution,
+  stored in the Media table) + client FontFace registration; the font
+  dropdown gained an "Upload a font" button, a `custom` category pill
+  and per-font delete.
+- **Save as template.** File → "Save as template…" persists the open
+  document as a private starter template (`UserTemplate` table,
+  design-style attribution, 50-kit quota, structural validation). The
+  editor Templates panel lists "Your templates" first, with apply and
+  delete.
+- **Smart templates — fields, CSV bulk fill and a REST fill API.**
+  Templates may declare fields; text elements carry `{{key}}` markers.
+  One substitution engine (`lib/templates/fields.ts` — pure, tested)
+  powers three surfaces: the editor's guided fill dialog (opens when
+  applying a fielded template), the dashboard CSV bulk flow (upload or
+  paste, column mapping preview, one design per row, `?persist=1`),
+  and `POST /api/templates/[slug]/fill` for agents and MCP (JSON
+  values/rows, raw CSV or multipart; render-only by default, persist
+  opt-in; agents without browser Origin headers pass CSRF by design).
+  12 new field-enabled templates ship (4 certificates, 3 business
+  cards, 2 quote posts, 2 event flyers, 1 invoice).
+- **Server-side brand kits.** `BrandKitRecord` + full CRUD at
+  `/api/brand-kits` (10 kits per attribution, validated colours/
+  palettes/fonts/logo data-URLs). The Brand panel syncs the active kit
+  debounced, keeps localStorage as offline fallback, and gained a kit
+  selector with create/delete and a live sync indicator.
+- **Preset catalog 8 → 60.** `PRESET_GROUPS` spans social, video,
+  docs, print and web/marketing sizes; the dashboard's 9th quick card
+  opens a searchable grouped browser ("More sizes") with custom-size
+  escape hatches.
+- **Template library 110 → 366.** Two deterministic computed variants
+  per design (Aurora colourway, Ink typography swap — pure transforms
+  in `lib/templates/variants.ts`, zero extra bundle bytes, stable
+  slugs, idempotent re-seeds) plus the 12 smart templates. Whites
+  survive colourways; field markers survive both transforms.
+- **Schema migration 0011** — `UserTemplate` + `BrandKitRecord` tables
+  and the nullable `Template.fields` column. Upgrade-safe from any
+  v0.16.5 database (new tables only; `npm run db:setup` applies and
+  re-seeds, refreshing the library to 366).
+
+### Changed
+
+- `FONTS` re-exported from `lib/fonts/catalog.ts` (same import path
+  via `lib/editor-utils`); layout preload unchanged for the original
+  63 families.
+- Dashboard template click on a smart template now substitutes EXAMPLE
+  values — raw `{{markers}}` never reach the canvas.
+
+## [0.16.5] — 2026-11-08
+## [0.16.5] — 2026-11-08
+
+### Added
+
+- **Pexels & Pixabay keys in the admin console — the Stock media
+  card (A5).** The two free stock-media keys behind the Photos and
+  Videos search rails are now managed on the AI & models page like
+  the AI providers: write-only key fields (stored keys echo as
+  masks only), a per-provider Test button and a per-provider Clear,
+  in a fixed two-provider card below Model slots. They are library
+  catalogs, not AI providers — the A4 decision, now manageable
+  without editing `.env` and redeploying. Precedence mirrors every
+  other credential in the console: a stored key wins over
+  `PEXELS_API_KEY` / `PIXABAY_API_KEY`, clearing it restores the env
+  fallback, and saving takes effect immediately (the key store rides
+  `AppConfig` behind the config module's 10 s in-process cache —
+  the same cost profile as the feature switches already sitting on
+  every AI route). The Model-slots banner now points at the card
+  instead of telling the operator to go edit environment variables.
+- **Stock-key Test button** — one minimal one-result search through
+  the provider's real search endpoint (`/v1/search` for Pexels,
+  `/api/` for Pixabay) with the effective key: the same call the
+  Photos rail makes, so a pass there is a pass in the panel, and a
+  401 says "rejected the key" in plain words. Admin-only,
+  same-origin, rate-limited to one probe per 10 s — it is one of
+  the only console actions that spends real provider quota. The
+  verdict never echoes the key, the request URL (Pixabay's key
+  rides the query string) or the provider's response body.
+
+### Changed
+
+- `stockPhotoProviders` / `stockVideoProviders` /
+  `stockPhotoAvailable` are now **async** — key resolution reads the
+  console store first. Internal API only; the routes that consume
+  them await, and `/api/stock-photo/available` +
+  `/api/stock-video/available` + `/api/ai/capabilities` answer
+  exactly as before (booleans and provider names, never keys).
+
+## [0.16.4] — 2026-11-07
+
+### Added
+
+- **Stock photo search on Pexels/Pixabay keys — the `imageSearch`
+  AI slot is retired (A4, #44).** "Find me a photo of a coffee
+  shop" is a library query against licensed stock catalogs, not a
+  generative one, and almost no OpenAI-compatible vendor serves the
+  `images/search` endpoint the old slot demanded — the standing 404
+  behind the A3 incident. Photo search now rides the same
+  self-hoster-key architecture as the Videos rail (v0.15 R6):
+  Pexels + Pixabay, plain REST, one free key each, and the same two
+  env keys (`PEXELS_API_KEY` / `PIXABAY_API_KEY`) activate both
+  rails. Every result carries a sanitized, durable credit block
+  (provider, author, license, source page) stored on the inserted
+  element and shown at insert and on selection — never burned into
+  the canvas or exports. No key configured ⇒ the Photos panel keeps
+  its bundled library, search answers `503 NO_PROVIDER` with the
+  operator hint, everything else is untouched (the F2b pattern). No
+  migration — stored provider tables that still carry an
+  `imageSearch` slot are read fine and drop it on the next save.
+
+### Fixed
+
+- **Photos categories are the results-mode exit hatch — always
+  render (#45).** A category chip could disappear behind the
+  results header after a web search, leaving no way back to the
+  bundled library.
+
+## [0.16.3] — 2026-11-07
+
+### Added
+
+- **Admin Logs view (`/admin/logs`) — "why did the AI feature fail?"
+  finally answerable from the console.** Every AI request through
+  `withProvider` now writes a durable telemetry row (AIUsage, extended
+  by migration `0010_ai_request_log`): feature, provider, model,
+  outcome status, round-trip duration and a scrubbed failure reason —
+  every outcome recorded, not just successes: provider failures carry
+  the provider's HTTP status, and the guard exits are logged with
+  their codes (403 rejected · 429 rate-limited · 503 disabled or
+  unconfigured, slot named). The page leads with a slot-status strip
+  (what each of the five capability slots resolves to right now), then
+  the request log with live tail (5 s, pauses on hidden tabs), window /
+  feature / outcome filters and per-feature call/error counters. Rows
+  are swept after 90 days like TrafficStat.
+- **Per-slot "Test" buttons on the AI & models page.** The A2 test
+  connection only proved chat worked — a chat-only provider (NVIDIA NIM
+  et al.) passed every test while image generation 404'd in production,
+  which is exactly the incident that prompted this release. Each slot
+  is now probed through the endpoint it actually uses: text/vision via
+  a minimal chat completion, image via a real minimal generation,
+  imageEdit via a deliberately image-less probe (a 400-class "must
+  provide images" answer PROVES the endpoint exists, costlessly),
+  imageSearch via a one-result search. Verdicts explain themselves —
+  a 404 says "this provider does not serve image generation; pin those
+  slots to a provider that does". Every slot row also shows the
+  endpoint path it exercises.
+
+### Fixed
+
+- **AI failure responses now carry the reason.** The 502 body from AI
+  routes includes `code: "PROVIDER_ERROR"` and a scrubbed `detail`
+  ("404 page not found (HTTP 404)") — the same string the Logs view
+  shows, so end users and the admin see one truth. Credential-shaped
+  tokens (nvapi-/sk-/Bearer…) are masked before anything is logged or
+  returned.
+- **OpenAI-style `b64_json` image responses work.** The SDK passes
+  non-URL items through untouched, and the image/image-edit routes only
+  read `data[0].base64` — providers answering `b64_json` (the OpenAI
+  shape) returned "no image". Both routes now accept either field.
+
+## [0.16.2] — 2026-11-07
+
+### Fixed
+
+- **Every console/env-configured AI provider failed with "Configuration
+  file not found or invalid" (A2 root-cause fix).** A1 injected the
+  resolved provider into `process.env.ZAI_BASE_URL`/`ZAI_API_KEY` before
+  calling `ZAI.create()`, on the belief that the SDK resolved env vars.
+  It does not — the SDK's `loadConfig()` only ever reads
+  `.z-ai-config` files (cwd → ~ → /etc). On any host without that file
+  (the canvix.app VPS included) every "Test connection" answered
+  502 "Provider initialization failed" and every AI feature answered
+  503, no matter what was saved in the console. `makeClient()`
+  (src/lib/ai/provider.ts) now constructs the SDK directly with the
+  resolved `{ baseUrl, apiKey }` — the constructor takes exactly that
+  shape, and any OpenAI-compatible endpoint works through it.
+
+### Added
+
+- **Multi-provider AI configuration (A2).** `/admin`'s AI page now has
+  a providers table — up to eight OpenAI-compatible endpoints (NVIDIA
+  NIM, OpenRouter, Z.ai, Groq, OpenAI…), one write-only key each — and
+  five capability slots (`text`, `vision`, `image`, `imageEdit`,
+  `imageSearch`) that can each be pinned to a different provider +
+  model, so Magic Write can run on one vendor while image generation
+  runs on another. Per-slot precedence: providers table → legacy
+  single override → env vars → `.z-ai-config` → unconfigured.
+  `/api/ai/capabilities` probes per slot; keys are preserved on edit
+  (empty field = keep the stored credential); one click imports the
+  A1 single-provider override into the table. Storage is one more
+  `AppConfig` JSON row (`ai.providers`) — no schema change. Per-row
+  Test buttons probe a specific provider (`{ providerId }` body on
+  `/api/admin/config/ai-test`).
+- **Real-time traffic panel (A2).** `/admin`'s overview now leads with
+  a live panel fed by `GET /api/admin/realtime` (2 s polling,
+  self-excluded from its own counters): requests/errors per second
+  over the last 60 s, 5-minute request/error/active-visitor/AI-call
+  totals, p50/p95 latency and the window's top routes. Counters live
+  in `src/lib/admin/realtime.ts` — a zero-import, hard-capped,
+  in-memory module statically linked into the observability wrapper
+  (cannot repeat the v0.16.1 edge-bundle regression); visitors are
+  per-boot salted hashes, never raw IPs; `CANVIX_TRAFFIC=0` disables
+  live recording together with the durable counters. Process-local by
+  design — TrafficStat/AIUsage remain the durable record.
+
+### Changed
+
+- `withProvider()` handlers now receive one `{ zai, model }` context
+  instead of a bare client — a slot's provider and model can no longer
+  drift apart between resolution and the request.
+- MCP `generate_design` uses the text slot's provider + model (was:
+  SDK default on whatever `getZAI()` resolved).
+
+## [0.16.1] — 2026-11-07
+
+### Fixed
+
+- **Self-hosted `next build` regression (A1 follow-up).** A1 wired the
+  traffic counters into `withLogging` with a static import of
+  `@/lib/admin/traffic` — the Prisma client — which broke the
+  observability module's stdlib-only contract (v0.12.5) and with it
+  every self-hosted production build: Next also compiles
+  `src/instrumentation.ts` for the edge runtime, Turbopack followed the
+  new import into Prisma's query-compiler wasm loader, and `next build`
+  failed with "The export default was not found in module
+  …query_compiler_bg.postgresql.raw.wasm" (first seen on the canvix.app
+  VPS, where the failed build also wiped `.next/standalone` under the
+  running process — every static asset 500'd until a successful
+  rebuild). The counter now loads lazily behind the documented
+  `NEXT_RUNTIME` define — the edge compilation context folds the guard
+  to `return` at build time, so Prisma is never traced into the edge
+  instrumentation bundle — while runtime behaviour on Node is unchanged
+  (fire-and-forget, error-swallowing, `CANVIX_TRAFFIC=0` opt-out).
+- **CI never ran `next build`.** The lint-unit gate type-checked,
+  linted and unit-tested, and the e2e suite boots `npm run dev` — so
+  the edge-instrumentation breakage passed every check and only failed
+  on a real deployer. lint-unit now runs the production build too
+  (timeout raised to fit).
+
+### Changed
+
+- `package-lock.json` version fields re-synced with `package.json`
+  (the 0.16.0 bump missed them, so every `npm install` on a deploy
+  VPS dirtied the lockfile).
+
+## [0.16.0] — 2026-11-07
+
+### Added
+
+- **Admin console, part 1 (A1).** `/admin` — the operator surface for
+  a self-hosted instance, with **zero new dependencies** (Prisma
+  models, hand-rolled SVG charts, the existing stack). Operator guide
+  and full decision record: `docs/ADMIN.md`. The highlights:
+  - **Fail-closed admin access.** Two paths only: the
+    `CANVIX_ADMIN_USERS` env bootstrap (set it, restart, sign in —
+    also the lockout recovery path) or a `User.role = 'admin'` granted
+    by another admin from the console. No first-user-is-admin, no
+    secret URL. The API re-checks every call independently of the UI
+    (401 unsigned / 403 non-admin); mutations are same-origin guarded;
+    self-role-change is refused.
+  - **Traffic analytics.** Every API request (all routes already pass
+    through the `withLogging` wrapper) increments a per-day aggregate:
+    route template, method, status, count — **never ids, IPs or query
+    strings**. The Overview page shows 14-day traffic, daily-active
+    users (userIds + hashed anon keys from dashboard/editor opens),
+    signups and AI calls (teal ok / red failed), plus top routes and
+    AI usage by feature. 90-day lazy retention; `CANVIX_TRAFFIC=0`
+    opts out; the workerd fire-and-forget caveat is documented.
+  - **User directory.** Searchable, paginated, with design counts,
+    active sessions and last activity per user; admin grant/revoke
+    with a two-step inline confirm; force sign-out (one bounded
+    DELETE on `Session`).
+  - **AI provider & model configuration.** A console override that
+    wins over `ZAI_BASE_URL`/`ZAI_API_KEY` (write-only key, masked
+    echo, half-configured states rejected), configurable
+    text/vision/image model ids validated before use, a live
+    connection test (1 per 10 s, 15 s circuit breaker), and seven
+    per-feature kill switches that gate the routes *and* the public
+    capabilities endpoint — a switched-off feature greys out in the
+    editor and answers 503 before any provider work.
+  - **Instance settings.** "Allow new sign-ups" answers
+    `503 SIGNUPS_CLOSED` — checked *before* the rate limiter so a
+    closed instance burns none of a visitor's attempt budget.
+    "Anonymous editing" gates anonymous design creation/saves only;
+    reading, sharing and exporting never break.
+  - **Honest e2e without registrations.** The acceptance spec seeds
+    its fixture users and sessions straight into Postgres (the `pg`
+    driver already in the tree) — the suite stays inside the 5/h/IP
+    register budget while proving the full path: gating, role
+    round-trip, switches reaching `/api/ai/capabilities`, counters
+    landing in the overview.
+
+### Changed
+
+- Prisma migration `0009_admin_console` (additive): `User.role`
+  default `'user'`, `AppConfig`, `TrafficStat`, `DailyActive`.
+- The Word Cloud plugin's `engines.canvix` range widened to
+  `>=0.13.4 <0.17.0` for this minor series.
+
+## [0.15.5] — 2026-11-07
+
+### Added
+
+- **Rich content & export, part 6 — stock video depth (R6).** A
+  provider-gated **Videos** rail: configurable stock-video
+  connectors (Pexels + Pixabay — free self-hoster keys), license
+  and attribution surfaced, **zero new dependencies**. Decisions
+  and the operator guide live in `docs/STOCK-VIDEO.md`; the
+  highlights:
+  - **The F2b gate, one class over.** No `PEXELS_API_KEY` /
+    `PIXABAY_API_KEY` on the server ⇒ the rail item never renders
+    and `/api/stock-video/*` answers `503 NO_PROVIDER` —
+    everything else in the editor keeps working. Availability is
+    probed once per editor mount from a secret-free endpoint.
+  - **One normalized result set.** `src/lib/stock-video.ts` maps
+    both providers to one shape (mp4 ladder + poster + sanitized
+    credit), parses every field defensively (unknown keys
+    ignored, `javascript:` URLs can never become credit links,
+    control characters stripped, lengths hard-capped) and caches
+    responses in memory for 24 h per instance (Pixabay's request).
+  - **Inserts ride the existing rails.** The browser downloads
+    the chosen rendition (both CDNs are CORS-open on GET —
+    verified, not assumed) into the chunked media store, so
+    quota, sha256 dedupe, the 32 MB cap and the library listing
+    all apply; a 413 or failed download falls back to the next
+    smaller rendition automatically.
+  - **Attribution is durable.** The credit block is stored on
+    `VideoElement.credit` (it rides autosave, versions, collab
+    and the offline merge), shown in the insert toast and as a
+    chip in the properties bar whenever the element is selected —
+    deliberately never rendered on canvas or burned into exports.
+  - **Honest testing without provider keys.** Unit suite parses
+    recorded provider fixtures; the acceptance e2e runs the FULL
+    path (search → browser download → upload → poster probe →
+    element with credit) against a local mock Pexels API serving
+    real ffmpeg-generated renditions
+    (`playwright.stockvideo.config.ts`, wired into CI); the
+    default suite asserts the gated world (hidden rail + 503).
+- **Verified**: tsc/eslint clean · unit 975/975 (25 new) ·
+  anonymous zero-registration e2e: gated spec + mock-provider
+  acceptance 2/2 · full local regression 65/65 in three
+  fresh-server batches · plugins flag-on 5/5 · production build
+  clean.
+
+## [0.15.4] — 2026-11-06
+
+### Added
+
+- **Rich content & export, part 5 — GIF export (R5).** Animated,
+  looping GIFs from any page range, rendered entirely in the browser
+  with **zero new dependencies** (a hand-rolled GIF89a writer + LZW
+  compressor, the R2/R4 house pattern). Every dependency decision is
+  on record in `docs/GIF-EXPORT.md`; the highlights:
+  - **One render session, three engines.** The GIF engine rides the
+    exact `createRenderSession` the two video engines use — R2's
+    deterministic fixed-timestep pacing and R3's frame-accurate
+    autoplay videos apply to GIFs for free.
+  - **A real quantizer, not a first-fit hack.** Median cut over 8
+    deterministic timeline samples (the same design always yields
+    the same palette); each palette colour is the most-popular
+    colour of its box, so flat fills pass through exactly. Per-pixel
+    indexing is a 15-bit nearest-colour LUT — O(1) per pixel.
+  - **Dithering is an option** (default on): standard Floyd–Steinberg,
+    error clamped into gamut. Turn it off for smaller files.
+  - **Size cap + honest timing.** 480/720/1080 px caps, a 25 MB byte
+    cap checked *during* the encode (early abort with advice), an
+    1800-frame cap refused *before* rendering in the dialog. Delays
+    are centiseconds and durations are reported from the actual
+    encoded delays (15 fps = 7 cs = 14.29 effective — stated, not
+    hidden). GIFs are silent; the dialog says so before you click.
+  - **Verified**: unit 60 new (PIL golden LZW streams decoded by an
+    independent in-test decoder; byte-level container assertions;
+    4096-entry table exhaustion) · new anonymous zero-registration
+    e2e with ffprobe as the independent parser, the page-range
+    acceptance, and the pre-flight cap refusal.
+
+## [0.15.3] — 2026-11-06
+
+### Added
+
+- **Rich content & export, part 4 — vector-text PDF (R4).** The PDF
+  export now emits **real selectable, searchable text** with embedded
+  subset fonts instead of rasterized pages, and shapes, lines,
+  strokes, tables, charts, embeds and frames render as true vectors
+  (photos keep their original JPEG bytes — `DCTDecode` passthrough).
+  The architecture and every dependency decision are on record in
+  `docs/PDF-VECTOR-EXPORT.md`; the highlights:
+  - **Text model via the SVG serializer's** — `layoutRichLines`
+    positions every run (rich spans or flat), baselines use Konva's
+    exact measured-metrics formula, underline/strike use Konva's
+    exact geometry, and per-glyph `TJ` adjustments are computed from
+    the same canvas measurements the editor wraps with, so glyph
+    placement matches the canvas to the pixel.
+  - **Font ladder, fail-closed:** embed a subset of the real Google
+    font (a tiny `/api/fonts/ttf` route negotiates TrueType bytes
+    through the same css2 CDN the app already renders with — legacy-UA
+    negotiation, weights snapped per family) → fall back to the
+    documented per-category standard-14 face (Helvetica/Times/
+    Courier + WinAnsi) when offline or unreachable → rasterize the
+    element only when glyph coverage drops below 75%.
+  - **Subsetting is hand-rolled** (`src/lib/pdf/ttf.ts`): used
+    glyphs only, composite components rewritten, re-indexed cmap,
+    rebuilt hmtx/loca/maxp, correct checksums — verified against
+    real Google-served fonts, cross-checked by fontTools on dev
+    machines, byte-compared through the module's own re-parser.
+  - **Per-element raster strips** (the video-export Konva compositor
+    reused) keep emoji stickers, plugin renders, filtered images,
+    drop shadows, curved/fx/gradient text pixel-perfect — a page
+    never degrades as a whole.
+  - **jsPDF removed** (net dependencies −1): the new ~250-line
+    writer covers the old raster path in 40 lines and does what no
+    jsPDF API exposes cleanly — per-glyph positioning, Type0
+    dictionaries, raw streams. 60 new unit tests (890 total), plus
+    an anonymous e2e asserting `pdftotext` extractability.
+
+### Changed
+
+- Export dialog: the PDF format renders from design data (no more
+  page-flipping waits during multi-page export); the quality control
+  now sets raster detail for photos/stickers while text stays
+  resolution-independent.
+
+## [0.15.2] — 2026-11-06
+
+### Added
+
+- **Rich content & export, part 3 — moving video in exports (R3).**
+  Autoplay video elements render their MOVING content in exported
+  videos — frame-accurately — instead of the poster frame they had
+  shown since v0.11.
+  - **`windowedSourceTime`** — the one source-time mapping both export
+    engines share (pure, unit-tested): page-local t=0 → trimStart,
+    looping wraps within the trim window, non-looping holds the final
+    frame, a trim past the file clamps to the loaded duration, and
+    every input is garbage-safe (never NaN, never negative).
+  - **WebCodecs engine: seek + draw per fixed timestep.** Before each
+    frame is composited, every visible autoplay video is seeked to its
+    exact source position — seeks are deduped (same rounded target ⇒
+    no-op), parallel across videos and individually bounded (3 s); a
+    seek that never completes draws the last decoded frame, so a slow
+    video source can only make the export take longer, never drop or
+    duplicate a frame (R2's deterministic pacing preserved).
+  - **MediaRecorder engine: wall-clock playback.** Autoplay videos
+    play beside the page audio — segment entry seeks to trimStart and
+    plays (muted — the export muxes page audio only; that boundary is
+    the R3 acceptance, unchanged), segment exit pauses + resets, and
+    the frame loop applies the trim window with the same rule the
+    presentation rAF tick uses.
+  - **Honest degradation everywhere**: non-autoplay videos keep the
+    static poster render (the presentation semantic); a source that
+    fails to load (CORS-blocked remote, gone media id, 12 s canplay
+    budget missed) falls back to the poster — fail-closed, the same
+    rule as the image loader; decode is capped at 12 simultaneous
+    videos (`MAX_EXPORT_VIDEOS`), the rest keep posters. Live videos
+    render without the play chip (an editor affordance — this one is
+    playing).
+  - The export dialog says so before you click: "Autoplay videos
+    export with their moving content frame-accurately."
+  - CPU cost, on the record: each visible autoplay video costs one
+    seek round-trip per exported frame on the WebCodecs path
+    (typically ~5–15 ms in Chromium — a 30 fps × 10 s page with one
+    video ≈ 300 seeks ≈ a few extra seconds); the MediaRecorder path
+    decodes in real time, same as presentation.
+  - New anonymous zero-registration e2e acceptance: a moving
+    test-pattern video uploads through the media store and exports
+    through BOTH engines; extracted frames at t=0.6 vs t=1.8 must
+    differ substantially (moving content) — while the same design
+    with autoplay OFF must stay static (the poster gate). Plus the
+    pure mapping/filter contracts in the unit suite.
+
+## [0.15.1] — 2026-11-05
+
+### Added
+
+- **Rich content & export, part 2 — WebCodecs export pipeline (R2).**
+  Silent designs export through `VideoEncoder` (VP9 with a VP8
+  fallback, `latencyMode: 'quality'`, explicit bitrate) into a
+  hand-rolled WebM muxer — zero new dependencies.
+  - **`src/lib/webm-muxer.ts`** — an EBML writer with the ordering
+    trap handled explicitly (small trees composed bottom-up;
+    streamed Segment/Cluster elements get 8-byte placeholders that
+    `finalize()` patches), 1 ms timecode scale, a cluster split
+    policy (≤ 5 s age, keyframe splits at ≥ 1 s, int16 relative
+    timecode ceiling, out-of-order re-base guard) and one CuePoint
+    per cluster. 21 unit tests verify it through an INDEPENDENT
+    mini EBML parser, plus an ffprobe cross-check that muxes real
+    ffmpeg-encoded VP9 frames and reads the file back as
+    matroska,webm.
+  - **Deterministic frame pacing** — every frame carries its exact
+    `frame / fps` microsecond stamp; there is no wall clock in the
+    loop, so slow rendering can only make the export take longer,
+    never drop or duplicate a frame. Backpressure rides
+    `encodeQueueSize`.
+  - **One render session, two engines** — the MediaRecorder loop
+    and the WebCodecs loop share the same canvas, Konva stages and
+    frame compositor (extracted in this release), so they draw
+    identical pixels.
+  - **Engine matrix** (`chooseVideoExportEngine`, pure and
+    unit-tested): page-audio designs keep MediaRecorder when it can
+    mux audio (WebCodecs is video-only for now — Opus-in-WebM via
+    `AudioEncoder` is a documented post-R3 evaluation); silent
+    designs get WebCodecs; WebCodecs-less browsers keep
+    MediaRecorder; a browser with audio but no audio-muxing
+    recorder now exports silent WebM instead of hard-failing.
+  - The export dialog shows which engine will run before you click.
+- **MP4 decision point, on the record**: MP4-everywhere needs a
+  hand-rolled moov/mdat muxer (multi-week) or a ~30 KB muxing
+  dependency — both rejected for R2; MP4 stays on the MediaRecorder
+  path where the browser can encode H.264.
+
+### Fixed
+
+- A float-precision trap in the muxer's vint bounds check: at
+  doubles ≥ 2^53 the guard `> 2**56 - 2` silently never fired
+  because `2**56 - 2` rounds back to `2**56` (16-wide spacing); the
+  guard is now `>= 2**56`. Found by the unit suite before any real
+  file was written.
+
+## [0.15.0] — 2026-11-05
+
+### Added
+
+- **Rich content & export, part 1 — rich text (R1).** Per-range
+  styling inside a single text box: bold, italic, underline,
+  strikethrough, colour and links as `spans` — style runs laid over
+  `TextElement.text`, with the existing flat fields kept as the
+  inherit-base.
+  - **One geometry module for all three renderers** —
+    `src/lib/rich-text.ts` normalizes, sanitizes, edits and LAYS OUT
+    the runs (`layoutRichLines`: greedy word-wrap across span
+    boundaries, hard breaks for over-wide words, textarea `\n` as a
+    hard line break, trailing whitespace dropped at wraps, per-run
+    coalescing, align-resolved line x). The editor's Konva nodes, the
+    SVG serializer and the video-export frame builder all consume the
+    same `PositionedRun[]` — the D7 charts pattern, so no renderer
+    re-derives positions.
+  - **The editing UX** — the existing textarea overlay gains a
+    floating selection toolbar (B / I / U / S, a colour input, a link
+    popover with Apply/Remove, and clear-styling) that applies to the
+    current selection, plus a styled mirror layer behind a transparent
+    textarea so the formatting is visible while editing. Every
+    keystroke reconciles the runs (`reconcileSpans`: common
+    prefix/suffix diff — insert, delete, cut, paste and replace all
+    ride one path; typing at a style boundary extends the run you are
+    inside).
+  - **Migration is lossless by construction** — legacy elements have
+    no `spans` and render through the untouched flat path; styling a
+    range CREATES the array; clearing it returns to flat with the base
+    fields never modified. A malformed array (text-length mismatch,
+    over the 128-run cap) normalizes to `null` — styling data can
+    never corrupt the text. 38 new unit tests cover the module
+    (sanitization, normalization, range ops, keystroke reconcile,
+    layout math with a deterministic fake measure).
+  - **Security** — links are http(s)-only, control-char-stripped and
+    length-capped (`sanitizeLink`, fail-closed) on every write path:
+    the editor toolbar, the MCP `update_element` patch whitelist, and
+    the normalize pass. The MCP patch validates runs against the
+    (possibly simultaneously patched) text and drops malformed arrays
+    instead of storing them.
+  - **Two bugs found by the new e2e while wiring the renderers,
+    both fixed**: the rich `Group`'s tight glyph `clientRect` put the
+    Transformer's anchors on the text itself (a click at the element
+    centre hit a bottom anchor and fired a phantom `transformstart`,
+    eating an undo step — now a transparent hit rect keeps the
+    declared box exactly like the flat `Konva.Text`), and a blur from
+    the textarea into the link popover committed the editing session
+    early (blur now ignores focus moves inside the toolbar).
+  - **Honest limits, on the record** — collab merge stays whole-box
+    LWW: two offline editors of one text box still last-writer-win
+    the ENTIRE element (text + spans ride together; per-span stamps
+    are a post-1.0 evaluation on real usage). Curved text
+    (`curve ≠ 0`) ignores spans in all three renderers. The splice
+    ghost-copies effect falls back to the flat path. SVG exports
+    render links styled (blue + underline) but not as clickable
+    `<a>` anchors. Gradient fills map across the whole element box
+    via per-run point offsets.
+  - **e2e acceptance** (anonymous, zero registrations): a legacy flat
+    element opens losslessly; bolding a range saves exactly
+    `[{Hello, bold}, { rich world}]` with the text untouched; the
+    mirror carries `<strong>` while editing; ONE undo reverts the
+    spans to null; the exported SVG contains both `font-weight="700"`
+    and `font-weight="400"` tspans; a `javascript:` URL applied
+    through the UI is stripped (never stored) while an `https://` URL
+    survives; the properties-bar "Rich text · Clear" chip flattens
+    the element.
+
+## [0.14.5] — 2026-11-05
+
+### Added
+
+- **Daily-driver depth, part 6 — even distribution (D3).** Select
+  three or more elements and space them evenly, the Canva/Figma
+  "spacing" behaviour: equal gaps between element edges, the outermost
+  elements stay exactly where they were.
+  - **One pure geometry module** — `src/lib/distribute.ts` holds the
+    distribution math (edge-gap semantics, floats walked with integer
+    output so rounding never drifts); the store action, the AI
+    assistant path and the unit tests all share it. Geometry uses the
+    element's local box, the same documented simplification the
+    page-align modes use.
+  - **A real store action** — `distributeElements` follows the
+    `alignElements` house pattern: ONE history entry (one undo step —
+    the old assistant path did one `updateElements` per element),
+    fresh HLC stamps on touched elements only, one collab
+    `page:replace` broadcast.
+  - **Position popover tiles** — a "Distribute" section with
+    Spacing H / Spacing V appears when three or more elements are
+    selected (hidden below the threshold where there is nothing to
+    space evenly).
+  - **Assistant + plugin parity** — the `distributeElements` agent
+    action (already in the Assistant vocabulary and the plugin
+    allowlist) now rides the same store action and geometry. Two
+    honest fixes came with it: the old inline math measured the span
+    to the last box's *leading* edge (off by its size — gaps were
+    uneven for unequal elements), and it refused overlapping
+    selections outright; Canva and Figma distribute those (the
+    overlap is evened out), and now Canvix does too.
+  - **Fixed** while auditing the README roadmap: the v0.14 checklist
+    was missing its image-filters entry (shipped as 0.14.3) — added.
+
+### Changed
+
+- The `distributeElements` AI/plugin action no longer refuses
+  overlapping selections with "Elements overlap — no distribution
+  applied"; it distributes them evenly (Canva/Figma behaviour) and
+  reports success.
+
+## [0.14.4] — 2026-11-05
+
+### Added
+
+- **Daily-driver depth, part 5 — data-bound charts (D7).** Charts
+  were one-shot decorations (the Apps panel exploded them into loose
+  rects and lines — edit one bar and the "chart" was gone). They are
+  now a native `chart` element whose data stays editable.
+  - **Four kinds, one element** — bar (grouped or stacked), line
+    (optional Catmull-Rom smoothing), donut (first series, centre
+    total, adjustable hole) and scatter (flat x,y pairs on numeric
+    axes). The toolbar converts between kinds in place; converting
+    out of scatter reuses the y values so nothing is lost.
+  - **One geometry module, three renderers** —
+    `src/lib/chart-geometry.ts` turns the element into pure vector
+    primitives; the editor (react-konva), the video exporter (Konva)
+    and the SVG exporter (strings) are thin adapters over the same
+    list, so all three render identical geometry by construction.
+    Smooth lines are sampled in the geometry itself; anchored text
+    uses the same wide-box trick in both Konva and SVG.
+  - **Editable after creation** — the toolbar's "Edit data" popover
+    is a spreadsheet: category labels, per-series values, series
+    names and colours, add/remove labels and series (typing updates
+    live; structural edits are one undo step each — the house
+    pattern). Plus grid / values / legend toggles, text size and
+    panel colours.
+  - **Everywhere a chart should be** — Elements panel "Charts" tab,
+    the Apps rail (now adding the native element), the layers panel,
+    SVG exports (annular-sector arc paths for donuts), video exports
+    — and while wiring the video exporter, tables, frames and embed
+    cards stopped vanishing from video exports entirely (they
+    previously fell through to an empty group; a pre-existing parity
+    gap closed while here).
+  - **Safe + agent-ready** — pasted charts run the hostile-input
+    gauntlet (kind whitelist with bar fallback, ≤ 6 series / 24
+    labels / finite clamped values, hole clamped); MCP gains
+    `add_chart` and `update_element` understands `series`,
+    `labels`, `kind`, `barMode`, `hole` and the display toggles.
+
 ## [0.14.3] — 2026-11-05
 
 ### Added
@@ -2197,3 +4560,116 @@ Canva-style dashboard & mobile polish.
 Initial release: Konva.js editor (text/shapes/lines/graphics/stickers/images),
 smart snapping, layers, templates, dashboard, autosave, PNG/JPG export,
 responsive mobile/tablet/desktop UI.
+
+### Evaluation note — v0.32.7
+
+The live benchmark spec exists (`tests/e2e/live-agent-benchmark.spec.ts`,
+`CANVIX_BENCH_LIVE=1`, writes `docs/BENCHMARK-v0.32.7.md` itself). Both
+session attempts were cut short by the provider gateway's real rate
+limits; no completion rates are claimed and the milestone PR was not
+merged on mocked results alone.
+
+### v0.34.0-a · the PR #95 reconciliation — spatial intelligence, intents, persistent runs, provider resilience, authoritative re-audit
+
+PR #95 (feat/v0327-spatial-resilience, 196c502) developed in parallel
+to main's v0.32.8/v0.33.x and was never merged; this merge folds its
+architecture into the v0.33.1 base on feat/v0340-quality-convergence:
+
+- spatial.ts — rotation-aware AABBs, z-order, INTENTIONAL layering
+  (card-behind-text is not a collision), section-scale band blocking,
+  2D free regions, the hierarchy ladder.
+- intent.ts — add/replace/reposition/restyle/redesign/remove/refine/
+  review classification; the plan-first gate now fires only for
+  create/add/redesign (SSE intent event + panel display).
+- persistent execution — DesignAgentRun.status/state (migration 0016);
+  live persistence via the loop's persistRun; an interrupted run's
+  next message gets the snapshot as recovery context.
+- provider resilience — chat-resilience.ts: bounded exponential
+  backoff, per-provider circuit breaker, the CONFIGURED fallback
+  chain (BYOK → instance → env/file), gateway token accounting —
+  SUPERSEDES v0.33.0's inline chat retry (route.ts).
+- authoritative re-audit — exactly ONE fix round, then the re-audit
+  is authoritative: remaining BLOCKING issues end the run INCOMPLETE
+  (never a success claim); advisories disclose only. The v0.32.8
+  "second fix round + disclosed residue" contract is retired
+  (tests updated; the superseded describe dropped).
+- router: the fix/improve family classifies deterministically — a
+  write request never needs a provider to be classified (the
+  discuss-misroute fix), plus 5 regressions from the live session.
+
+Merge resolution notes: 5 conflicted files; the PR's side taken for
+the audit-round contract (the user's mandate rejects disclosed-
+unfixed residue), ours kept for plan scaling/capture emission/
+type#id alias/recovery note + all v0.33.x work; the harness union
+keeps both suites (180/180) with the superseded contract tests
+updated to the INCOMPLETE verdict.
+
+Verified on the branch: typecheck, lint, build green; full suite
+1,830/1,830 (131 files — +spatial +intent +chat-resilience).
+
+### feat(v0.34.0): the deterministic correction engine — convergence in code, authoritative execution, semantic verification, batch placements
+
+The v0.33.1 live repro terminated via the idle guard with 12
+disclosed-unfixed audit issues; every one was mechanically
+repairable. This milestone makes the run CONVERGE instead of
+disclosing residue (plus the reconciliation merge of PR #95 above):
+
+- **repair.ts — the deterministic correction engine.** Covered
+  texts are RAISED above their opaque coverers (reorderLayers,
+  never moved or rewritten); entirely-off-canvas elements are
+  clamped back inside (deliberate full-bleed is never touched);
+  unreadable text gets the first passing fill from a deterministic
+  ladder (white → black → ±25%/±50% shades of the authored fill —
+  the palette survives when possible); sliver assets scale to
+  visibility keeping aspect + centre. Locked elements and
+  intentional layering are never touched; nothing repairs without
+  a matching audit issue class (never speculative). The engine
+  VERIFIES reality rather than trusting issue strings (a "low
+  contrast" claim that computes to 3.17:1 is not "repaired").
+- **Loop wiring — repair before the LLM round.** The audit round
+  now plans + applies the deterministic repair through the same
+  acked bridge as model actions (undoable, authoritative), re-
+  audits, and only sends the REMAINING blocking issues to the
+  model's single fix round. The repair is disclosed as an
+  observation and counted in the verification log.
+- **Authoritative adds (client).** An add action is confirmed
+  against the store — the element count must actually grow; an
+  apply that produced no change acks FAIL (addStockPhoto downloads
+  asynchronously and is disclosed; addPage adds a page).
+- **Semantic illustration verification.** The illustration concept
+  is extracted from the brief ("central TECHNOLOGY illustration" →
+  technology); qualification is IMAGE elements only at ≥10% of the
+  page, and a named asset must relate to the concept (stemmed word
+  match against the name/alt — illustrations now stamp
+  "Circuit board (tech pack)"). An arbitrary birthday-cake photo no
+  longer satisfies a technology-illustration requirement by area.
+  Unnamed elements still qualify by area — the vision round judges
+  their relevance. The composition prompt respects minimalism.
+- **add_many — batch placements.** Up to 10 placement tools
+  (add_text/add_shape/add_sticker/add_icon/add_illustration/
+  add_image/add_qr) in ONE round-trip; every item is sanitized
+  exactly as a direct call and one bad item rejects the whole
+  batch with its index (never a partial apply). A full poster lands
+  in ~4-6 calls instead of 20+ single placements.
+
+Verified on the branch: harness 188/188 (+13; the repair engine 8,
+batch 5, semantic 2, the live integration 1 — covered text + low
+contrast repaired in code, re-audit authoritative-clean, done
+accepted, zero extra model turns); full suite 1,846/1,846 across
+132 files; typecheck, lint and production build green.
+
+### Fixed — v0.34.1: the wrap-up repair — a guard exit fixes what code can fix before disclosing
+
+The 27 Nov live evaluation (the NEON after-run, 38 steps · 40
+actions) ended at the CYCLE guard with 12 disclosed-unfixed
+low-contrast issues — every one a fill-ladder fix. The deterministic
+repair only ran on the DONE path; a run that wraps at a guard exit
+(idle/cycle/strikes) never reached it. guardExit now plans + applies
+the deterministic repair FIRST (no model round-trip — the run is
+ending anyway; the repairs ride the same acked bridge, undoable +
+authoritative), re-audits, and discloses only the genuine residue.
+The wrap-up message says "residue after the deterministic repair".
+
+Harness: +1 regression (the cycle-guard wrap-up with contrast residue
+applies the repair through the bridge, re-audits, then discloses) —
+1,847/1,847 across the full suite.

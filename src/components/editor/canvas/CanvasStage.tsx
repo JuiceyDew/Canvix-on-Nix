@@ -5,7 +5,7 @@ import type Konva from 'konva'
 import { Group, Layer, Line, Rect, Stage, Transformer } from 'react-konva'
 import type { KonvaEventObject } from 'konva/lib/Node'
 import { useEditorStore, currentPageData } from '@/store/editor-store'
-import { gradientProps, computeSnap, clamp, type GuideLine } from '@/lib/editor-utils'
+import { gradientProps, computeSnap, clamp, pageSize, type GuideLine } from '@/lib/editor-utils'
 import { canvasBridge } from './canvas-bridge'
 import { ElementNode } from './element-node'
 import { Rulers } from './rulers'
@@ -15,7 +15,27 @@ import { CanvasContextMenu, type ContextMenuState } from './context-menu'
 import { CollabOverlay } from './CollabOverlay'
 import { CommentPins } from './CommentPins'
 import { getActiveCollabSession } from '@/hooks/use-collab'
+import { useIsTouch } from '@/hooks/use-touch'
+import {
+  anchoredPan,
+  dblTapZoomTarget,
+  hitStrokeFloor,
+  longPressCancelled,
+  LONG_PRESS_MS,
+  selectionChrome,
+} from '@/lib/touch-gestures'
 import { tableGeometry } from '@/lib/v06-geometry'
+import {
+  applyStyleToRange,
+  LINK_COLOR,
+  normalizeSpans,
+  reconcileSpans,
+  styleStateInRange,
+  type RangeStyleState,
+  type SpanStylePatch,
+} from '@/lib/rich-text'
+import type { TextSpan } from '@/lib/types'
+import { Bold, Check, Italic, Link2, Strikethrough, Underline, X } from 'lucide-react'
 
 /** canva-measured tokens */
 const GUIDE_COLOR = '#9954FF' // rgb(153,84,255) — measured 2026-09-03
@@ -62,12 +82,34 @@ export default function CanvasStage() {
   const [containerSize, setContainerSize] = useState({ w: 0, h: 0 })
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [guides, setGuides] = useState<GuideLine[]>([])
+
+  // v0.17 (Wave 2): on-demand webfonts — Konva doesn't redraw when a
+  // webfont settles, so the loader broadcasts and we repaint the stage.
+  useEffect(() => {
+    const onFonts = () => stageRef.current?.batchDraw()
+    window.addEventListener('canvix:fonts-loaded', onFonts)
+    return () => window.removeEventListener('canvix:fonts-loaded', onFonts)
+  }, [])
   /** v0.7: mirror of `guides` for cheap equality checks during drag */
   const guidesRef = useRef<GuideLine[]>([])
   const [editingTextId, setEditingTextId] = useState<string | null>(null)
   /** v0.6: table cell being edited via the overlay ({ id, row, col }) */
   const [editingCell, setEditingCell] = useState<{ id: string; row: number; col: number } | null>(null)
   const [editValue, setEditValue] = useState('')
+  /** v0.15 (R1): rich text — spans for the element being edited (null = flat) */
+  const [editSpans, setEditSpans] = useState<TextSpan[] | null>(null)
+  /** toolbar chip state for the CURRENT textarea selection */
+  const [selState, setSelState] = useState<RangeStyleState | null>(null)
+  /** true while the textarea has a NON-collapsed selection (drives the
+   *  toolbar buttons' disabled state) */
+  const [hasSelRange, setHasSelRange] = useState(false)
+  /** link popover */
+  const [linkOpen, setLinkOpen] = useState(false)
+  const [linkDraft, setLinkDraft] = useState('')
+  /** live mirror of {value, spans} — the onChange diff needs the PREVIOUS
+   *  value synchronously, and commit must read the freshest spans */
+  const textEditRef = useRef<{ value: string; spans: TextSpan[] | null }>({ value: '', spans: null })
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null)
   /** freehand draft: [x0,y0,x1,y1,…] in page coords */
   const [draft, setDraft] = useState<number[] | null>(null)
   /** marquee draft in PAGE coords */
@@ -92,7 +134,32 @@ export default function CanvasStage() {
   const panGestureRef = useRef<{ active: boolean; startX: number; startY: number; baseX: number; baseY: number } | null>(null)
   const pinchRef = useRef<{ dist: number; zoom: number; mid: { x: number; y: number }; pan: { x: number; y: number } } | null>(null)
 
+  // v0.35 (M1): coarse primary pointer → touch-first selection chrome
+  // and widened hit areas (see lib/touch-gestures.ts for the decisions)
+  const coarse = useIsTouch()
+  /** long-press → context menu: armed on 1-finger touchstart, cancelled
+   *  by slop movement, finger lift, or a second finger (pinch) */
+  const longPressRef = useRef<{ timer: number; startX: number; startY: number } | null>(null)
+  /** true from the moment a long-press opened the menu until the finger
+   *  lifts — blocks pan/pinch so the canvas doesn't move behind the menu */
+  const gestureLockRef = useRef(false)
+  /** timestamp of the last touch-opened context menu. Android synthesizes
+   *  a contextmenu event after long-press; the guard stops a double menu */
+  const touchMenuGuardRef = useRef(0)
+
   const page = currentPageData({ pages, currentPage })
+  // v0.18 (Wave 3): grid overlay prefs + per-page size override
+  const showGrid = useEditorStore((s) => s.showGrid)
+  const gridSize = useEditorStore((s) => s.gridSize)
+  const { width: pw, height: ph } = useMemo(() => pageSize(page, width, height), [page, width, height])
+  // v0.18 (Wave 3): the grid lines (page px) — memoised so typing doesn't rebuild
+  const gridLines = useMemo(() => {
+    if (!showGrid) return []
+    const lines: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
+    for (let x = gridSize; x < pw; x += gridSize) lines.push({ x1: x, y1: 0, x2: x, y2: ph })
+    for (let y = gridSize; y < ph; y += gridSize) lines.push({ x1: 0, y1: y, x2: pw, y2: y })
+    return lines
+  }, [showGrid, gridSize, pw, ph])
 
   // ── container size ─────────────────────────────────────────
   useEffect(() => {
@@ -139,18 +206,18 @@ export default function CanvasStage() {
   const fitToScreen = useCallback(() => {
     if (containerSize.w < 50 || containerSize.h < 50) return
     const pad = showRulers ? 128 : 100
-    const z = Math.min((containerSize.w - pad) / width, (containerSize.h - pad) / height, 1.5)
+    const z = Math.min((containerSize.w - pad) / pw, (containerSize.h - pad) / ph, 1.5)
     const clamped = Math.max(0.05, z)
     setZoom(clamped)
     prevZoomRef.current = clamped
     const centered = {
-      x: (containerSize.w - width * clamped) / 2,
-      y: (containerSize.h - height * clamped) / 2,
+      x: (containerSize.w - pw * clamped) / 2,
+      y: (containerSize.h - ph * clamped) / 2,
     }
     prevPanRef.current = centered
     setPan(centered)
     userZoomedRef.current = false
-  }, [containerSize, width, height, setZoom, showRulers])
+  }, [containerSize, pw, ph, setZoom, showRulers])
 
   // fit on mount & on design size change & on resize (if user hasn't zoomed)
   useEffect(() => {
@@ -158,21 +225,21 @@ export default function CanvasStage() {
     if (userZoomedRef.current) return
     const raf = requestAnimationFrame(() => fitToScreen())
     return () => cancelAnimationFrame(raf)
-  }, [containerSize.w, containerSize.h, width, height, fitToScreen])
+  }, [containerSize.w, containerSize.h, pw, ph, fitToScreen])
 
   // ── bridge registration ────────────────────────────────────
   useEffect(() => {
     canvasBridge.stage = stageRef.current
     canvasBridge.layer = layerRef.current
-    canvasBridge.pageWidth = width
-    canvasBridge.pageHeight = height
+    canvasBridge.pageWidth = pw
+    canvasBridge.pageHeight = ph
     canvasBridge.fitToScreen = fitToScreen
     return () => {
       canvasBridge.stage = null
       canvasBridge.layer = null
       canvasBridge.fitToScreen = null
     }
-  }, [width, height, fitToScreen])
+  }, [pw, ph, fitToScreen])
 
   // keep bridge pan/zoom fresh
   useEffect(() => {
@@ -231,9 +298,22 @@ export default function CanvasStage() {
     const el = p.elements.find((e) => e.id === id)
     if (!el) return
     const rect =
-      el.type === 'ellipse' || el.type === 'star'
+      el.type === 'ellipse' || el.type === 'star' || el.type === 'polygon'
         ? { x: node.x() - el.width / 2, y: node.y() - el.height / 2, width: el.width, height: el.height, rotation: el.rotation }
         : { x: node.x(), y: node.y(), width: el.width, height: el.height, rotation: el.rotation }
+    // v0.18 (Wave 3): snap-to-grid — rounds the drag position to the grid
+    // BEFORE element snapping, so element alignment still wins on top
+    if (state.snapToGrid && state.gridSize >= 8) {
+      const gs = state.gridSize
+      const topLeft =
+        el.type === 'ellipse' || el.type === 'star' || el.type === 'polygon'
+          ? { x: node.x() - el.width / 2, y: node.y() - el.height / 2 }
+          : { x: node.x(), y: node.y() }
+      const snappedX = Math.round(topLeft.x / gs) * gs
+      const snappedY = Math.round(topLeft.y / gs) * gs
+      node.x(node.x() + (snappedX - topLeft.x))
+      node.y(node.y() + (snappedY - topLeft.y))
+    }
     const others = p.elements
       .filter((e) => e.id !== id && e.visible)
       .map((e) => ({ x: e.x, y: e.y, width: e.width, height: e.height, rotation: e.rotation }))
@@ -248,7 +328,8 @@ export default function CanvasStage() {
         )
       }
     }
-    const { dx, dy, guides: g } = computeSnap(rect, others, { width: state.width, height: state.height })
+    const { width: pageW, height: pageH } = pageSize(p, state.width, state.height)
+    const { dx, dy, guides: g } = computeSnap(rect, others, { width: pageW, height: pageH })
     if (dx !== 0 || dy !== 0) {
       node.x(node.x() + dx)
       node.y(node.y() + dy)
@@ -290,7 +371,14 @@ export default function CanvasStage() {
     // if the text lives inside a group, edit via double-click is disabled for simplicity
     state.pushHistory()
     setEditingTextId(id)
-    setEditValue((el as TextElement).text)
+    const startText = (el as TextElement).text
+    const startSpans = normalizeSpans((el as TextElement).spans ?? null, startText)
+    setEditValue(startText)
+    setEditSpans(startSpans)
+    textEditRef.current = { value: startText, spans: startSpans }
+    setSelState(null)
+    setHasSelRange(false)
+    setLinkOpen(false)
   }, [])
 
   const commitEditText = useCallback(async () => {
@@ -311,7 +399,12 @@ export default function CanvasStage() {
     }
     if (!id) return
     setEditingTextId(null)
-    useEditorStore.getState().updateElementsLive([id], { text })
+    setEditSpans(null)
+    setSelState(null)
+    setHasSelRange(false)
+    setLinkOpen(false)
+    const final = textEditRef.current
+    useEditorStore.getState().updateElementsLive([id], { text: final.value, spans: final.spans })
     // sync measured height after the Konva text re-renders
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
@@ -406,7 +499,7 @@ export default function CanvasStage() {
     }
     const onUp = () => {
       setDraftGuide(null)
-      const limit = axis === 'x' ? width : height
+      const limit = axis === 'x' ? pw : ph
       if (position > -30 && position < limit + 30) addManualGuide(axis, position)
     }
     const onKey = (e: KeyboardEvent) => {
@@ -420,7 +513,7 @@ export default function CanvasStage() {
       window.removeEventListener('mouseup', onUp)
       window.removeEventListener('keydown', onKey)
     }
-  }, [guideDragging, pan, zoom, width, height, addManualGuide])
+  }, [guideDragging, pan, zoom, pw, ph, addManualGuide])
 
   const beginGuideFromRuler = (axis: 'x' | 'y', pagePos: number) => {
     if (editingMode !== 'editing' || tool === 'draw') return
@@ -433,12 +526,12 @@ export default function CanvasStage() {
     if (g.axis === 'x') {
       const nx = node.x()
       node.x(g.position) // restore; state drives the final position
-      if (nx < -40 || nx > width + 40) removeManualGuide(g.id)
+      if (nx < -40 || nx > pw + 40) removeManualGuide(g.id)
       else moveManualGuide(g.id, nx)
     } else {
       const ny = node.y()
       node.y(g.position)
-      if (ny < -40 || ny > height + 40) removeManualGuide(g.id)
+      if (ny < -40 || ny > ph + 40) removeManualGuide(g.id)
       else moveManualGuide(g.id, ny)
     }
   }
@@ -494,9 +587,58 @@ export default function CanvasStage() {
     }
   }
 
+  // ── v0.35 (M1): long-press → context menu (touch analogue of
+  // right-click — see handleContextMenu for the desktop path) ────
+  /** top-level element under a node: walk up to the OUTERMOST node named
+   *  'cv-element' (every element's outermost node carries the element id
+   *  and that name). Overwriting as we climb makes nested group children
+   *  resolve to their top-level group, and plain elements (direct
+   *  children of the pan/zoom Group) resolve to themselves. Transformer
+   *  anchors resolve to null — pressing a handle is not pressing the
+   *  element, matching desktop right-click on a handle. */
+  const resolveTopElement = (node: Konva.Node | null): string | null => {
+    let n: Konva.Node | null = node
+    let found: string | null = null
+    while (n && n !== stageRef.current) {
+      if (n.name() === 'cv-element' && n.id()) found = n.id()
+      n = n.parent
+    }
+    return found
+  }
+
+  const cancelLongPress = () => {
+    const lp = longPressRef.current
+    if (lp) {
+      clearTimeout(lp.timer)
+      longPressRef.current = null
+    }
+  }
+
+  const armLongPress = (clientX: number, clientY: number, elementId: string | null) => {
+    cancelLongPress()
+    longPressRef.current = {
+      timer: window.setTimeout(() => {
+        longPressRef.current = null
+        gestureLockRef.current = true
+        touchMenuGuardRef.current = Date.now()
+        // a press that began on empty canvas started a pan — cancel it so
+        // the canvas doesn't drift behind the open menu
+        endPan()
+        const state = useEditorStore.getState()
+        if (elementId && !state.selectedIds.includes(elementId)) state.setSelection([elementId])
+        setCtxMenu({ x: clientX, y: clientY, kind: elementId ? 'element' : 'page' })
+      }, LONG_PRESS_MS),
+      startX: clientX,
+      startY: clientY,
+    }
+  }
+
   const handleStageTouchStart = (e: KonvaEventObject<TouchEvent>) => {
     if (editingMode !== 'editing' || tool === 'draw') return
+    // a long-press menu is open — no new gestures until the finger lifts
+    if (gestureLockRef.current) return
     if (e.evt.touches.length === 2) {
+      cancelLongPress() // second finger lands → the pinch takes over
       const [a, b] = [e.evt.touches[0], e.evt.touches[1]]
       const container = containerRef.current?.getBoundingClientRect()
       if (!container) return
@@ -510,10 +652,42 @@ export default function CanvasStage() {
       return
     }
     const target = e.target
-    if (target === e.target.getStage() || target.name() === 'page-bg') {
+    const t = e.evt.touches[0]
+    const onEmpty = target === e.target.getStage() || target.name() === 'page-bg'
+    if (onEmpty) {
       clearSelection()
-      if (e.evt.touches[0]) beginPan(e.evt.touches[0].clientX, e.evt.touches[0].clientY)
+      if (t) beginPan(t.clientX, t.clientY)
     }
+    // v0.35 (M1): every 1-finger press arms the long-press menu (empty
+    // press → page menu; element press → element menu, right-click
+    // parity). Slop movement, lift or a second finger cancels it.
+    if (t && !commentsOpen) armLongPress(t.clientX, t.clientY, onEmpty ? null : resolveTopElement(target))
+  }
+
+  // ── v0.35 (M1): double-tap zoom on empty canvas (canva-mobile
+  // toggle: below 100% → zoom to 100% at the tap point, else → fit) ──
+  const handleStageDblTap = (e: KonvaEventObject<TouchEvent>) => {
+    if (editingMode !== 'editing' || tool !== 'select' || commentsOpen) return
+    const onEmpty = e.target === e.target.getStage() || e.target.name() === 'page-bg'
+    if (!onEmpty) return // double-tap on an element is text editing (element-node)
+    const container = containerRef.current?.getBoundingClientRect()
+    if (!container) return
+    const t = e.evt.changedTouches[0] ?? e.evt.touches[0]
+    const sx = (t?.clientX ?? container.left + container.width / 2) - container.left
+    const sy = (t?.clientY ?? container.top + container.height / 2) - container.top
+    const choice = dblTapZoomTarget(zoom)
+    if (choice === 'fit') {
+      fitToScreen()
+      return
+    }
+    const pagePt = { x: (sx - pan.x) / zoom, y: (sy - pan.y) / zoom }
+    const nextPan = anchoredPan(pagePt, choice, { x: sx, y: sy })
+    userZoomedRef.current = true
+    prevZoomRef.current = choice
+    prevPanRef.current = nextPan
+    setZoom(choice)
+    setPan(nextPan)
+    canvasBridge.pan = nextPan
   }
 
   // window-level gesture listeners (pan + pinch + marquee)
@@ -548,6 +722,14 @@ export default function CanvasStage() {
       endPan()
     }
     const onTouchMove = (e: TouchEvent) => {
+      // v0.35 (M1): a long-press menu is open — no gestures behind it
+      if (gestureLockRef.current) return
+      // v0.35 (M1): slop movement cancels an armed long-press
+      const lp = longPressRef.current
+      if (lp && e.touches.length === 1) {
+        const t = e.touches[0]
+        if (longPressCancelled({ x: lp.startX, y: lp.startY }, { x: t.clientX, y: t.clientY })) cancelLongPress()
+      }
       const pinch = pinchRef.current
       if (pinch && e.touches.length === 2) {
         const [a, b] = [e.touches[0], e.touches[1]]
@@ -571,6 +753,10 @@ export default function CanvasStage() {
       }
     }
     const onTouchEnd = (e: TouchEvent) => {
+      // v0.35 (M1): lift cancels an armed long-press and releases the
+      // menu gesture lock (pan/pinch resume on the next touch)
+      cancelLongPress()
+      if (gestureLockRef.current && e.touches.length === 0) gestureLockRef.current = false
       if (pinchRef.current && e.touches.length < 2) pinchRef.current = null
       if (e.touches.length === 0) endPan()
     }
@@ -592,6 +778,9 @@ export default function CanvasStage() {
   const handleContextMenu = (e: KonvaEventObject<PointerEvent>) => {
     e.evt.preventDefault()
     if (editingMode !== 'editing') return
+    // v0.35 (M1): Android synthesizes contextmenu after a long-press —
+    // if our touch timer already opened the menu, this is a duplicate
+    if (Date.now() - touchMenuGuardRef.current < 700) return
     const target = e.target
     const isElement = target.name() === 'cv-element'
     if (isElement) {
@@ -678,9 +867,30 @@ export default function CanvasStage() {
   // ── render ─────────────────────────────────────────────────
   const bg = page.background
   const bgProps =
-    bg.type === 'gradient' ? gradientProps(bg.from, bg.to, bg.angle, width, height) : { fill: bg.color }
+    bg.type === 'gradient' ? gradientProps(bg.from, bg.to, bg.angle, pw, ph) : { fill: bg.color }
 
   const editingText = editingTextId ? (page.elements.find((e) => e.id === editingTextId) as TextElement | undefined) : undefined
+
+  /** v0.15 (R1): apply a rich-text style patch to the CURRENT textarea
+   *  selection (one live element patch — the editing session already owns
+   *  a single history entry from beginEditText, so undo stays one step). */
+  const applyRichStyle = useCallback(
+    (patch: SpanStylePatch) => {
+      const ta = textAreaRef.current
+      if (!ta || !editingTextId) return
+      const start = ta.selectionStart
+      const end = ta.selectionEnd
+      if (start === end) return
+      const cur = textEditRef.current
+      const next = applyStyleToRange(cur.spans, cur.value, start, end, patch)
+      textEditRef.current = { value: cur.value, spans: next }
+      setEditSpans(next)
+      useEditorStore.getState().updateElementsLive([editingTextId], { spans: next })
+      setSelState(styleStateInRange(next, cur.value, start, end))
+      setHasSelRange(start !== end)
+    },
+    [editingTextId],
+  )
 
   // v0.6: table cell overlay geometry
   const editingTable = editingCell ? (page.elements.find((e) => e.id === editingCell.id) as import('@/lib/types').TableElement | undefined) : undefined
@@ -725,8 +935,14 @@ export default function CanvasStage() {
         letterSpacing: `${editingText.letterSpacing * zoom}px`,
         color: editingText.fill,
         textAlign: editingText.align === 'justify' ? 'left' : editingText.align,
+        // v0.18 (Wave 3): bidi base direction — the browser applies the
+        // Unicode bidi algorithm per the textarea's dir while typing
+        direction: editingText.direction === 'rtl' ? 'rtl' : 'ltr',
       }
     : null
+
+  /** v0.35 (M1): pointer-appropriate selection chrome (screen px) */
+  const chrome = selectionChrome(coarse)
 
   /** canva-style circle anchors on the transformer */
   const anchorStyleFunc = useCallback((anchor: Konva.Shape) => {
@@ -748,17 +964,28 @@ export default function CanvasStage() {
           height={containerSize.h}
           onMouseDown={handleStageMouseDown}
           onTouchStart={handleStageTouchStart}
+          onDblTap={handleStageDblTap}
           onContextMenu={handleContextMenu}
           onWheel={handleWheel}
         >
           <Layer ref={layerRef}>
-            <Rect x={pan.x} y={pan.y} width={width * zoom} height={height * zoom} {...bgProps} name="page-bg" />
+            <Rect x={pan.x} y={pan.y} width={pw * zoom} height={ph * zoom} {...bgProps} name="page-bg" />
             <Group x={pan.x} y={pan.y} scaleX={zoom} scaleY={zoom}>
+              {/* v0.18 (Wave 3): grid overlay — under the elements, never
+                  exported. v0.31.4 (issue #128): the named group lets
+                  captureStage() hide the grid for thumbnails/raster
+                  exports instead of baking it into them */}
+              <Group name="grid" listening={false}>
+                {gridLines.map((l, i) => (
+                  <Line key={i} points={[l.x1, l.y1, l.x2, l.y2]} stroke="#B3B6C4" strokeWidth={1 / zoom} listening={false} perfectDrawEnabled={false} />
+                ))}
+              </Group>
               {page.elements.map((el) => (
                 <ElementNode
                   key={el.id}
                   element={el}
                   interactive={interactive}
+                  coarse={coarse}
                   registerNode={registerNode}
                   onDragMoveNode={handleDragMoveNode}
                   onDragEndNode={handleDragEndNode}
@@ -780,28 +1007,36 @@ export default function CanvasStage() {
                 rotateEnabled
                 flipEnabled={false}
                 boundBoxFunc={(oldBox, newBox) => (newBox.width < 8 || newBox.height < 8 ? oldBox : newBox)}
-                // canva-measured selection chrome: #7630D7 2px border + white circle handles
+                // canva-measured selection chrome: #7630D7 2px border + white circle handles.
+                // v0.35 (M1): Konva's Transformer overrides getAbsoluteTransform to ignore
+                // its ancestors — it renders chrome in ABSOLUTE stage px whatever the
+                // zoom group does. So these are plain screen px: 24px targets (WCAG
+                // 2.5.8) when the primary pointer is coarse, the canva-measured 10px
+                // for mice. (The old `value / zoom` props double-compensated: at
+                // zoom ≠ 1 the anchors rendered at size/zoom screen px and Konva's
+                // corner rotate zones (anchorSize × 2) swallowed taps far outside
+                // the element — near-selection taps could never deselect.)
                 borderStroke={SELECTION_COLOR}
-                borderStrokeWidth={2 / zoom}
+                borderStrokeWidth={chrome.borderStrokeWidth}
                 borderDash={undefined}
                 anchorStroke={SELECTION_COLOR}
                 anchorFill="#FFFFFF"
-                anchorSize={10 / zoom}
-                anchorCornerRadius={5 / zoom}
+                anchorSize={chrome.anchorSize}
+                anchorCornerRadius={chrome.anchorCornerRadius}
                 anchorStyleFunc={anchorStyleFunc}
                 anchorStrokeWidth={0}
-                rotateAnchorOffset={26 / zoom}
+                rotateAnchorOffset={chrome.rotateAnchorOffset}
                 rotationSnaps={[0, 45, 90, 135, 180, 225, 270, 315]}
                 rotationSnapTolerance={4}
-                padding={2 / zoom}
+                padding={chrome.padding}
                 useSingleNodeRotation
               />
               {/* snapping guides — canva #9954FF 2px */}
               {guides.map((g, i) =>
                 g.axis === 'x' ? (
-                  <Rect key={i} x={g.position} y={0} width={2 / zoom} height={height} fill={GUIDE_COLOR} listening={false} />
+                  <Rect key={i} x={g.position} y={0} width={2 / zoom} height={ph} fill={GUIDE_COLOR} listening={false} />
                 ) : (
-                  <Rect key={i} x={0} y={g.position} width={width} height={2 / zoom} fill={GUIDE_COLOR} listening={false} />
+                  <Rect key={i} x={0} y={g.position} width={pw} height={2 / zoom} fill={GUIDE_COLOR} listening={false} />
                 )
               )}
               {/* v0.3.1: manual ruler guides — draggable; double-click or drag off-page to delete */}
@@ -811,7 +1046,7 @@ export default function CanvasStage() {
                     key={g.id}
                     x={g.position}
                     y={0}
-                    points={[0, -40, 0, height + 40]}
+                    points={[0, -40, 0, ph + 40]}
                     stroke={GUIDE_COLOR}
                     strokeWidth={1 / zoom}
                     hitStrokeWidth={10 / zoom}
@@ -826,7 +1061,7 @@ export default function CanvasStage() {
                     key={g.id}
                     x={0}
                     y={g.position}
-                    points={[-40, 0, width + 40, 0]}
+                    points={[-40, 0, pw + 40, 0]}
                     stroke={GUIDE_COLOR}
                     strokeWidth={1 / zoom}
                     hitStrokeWidth={10 / zoom}
@@ -842,7 +1077,7 @@ export default function CanvasStage() {
               {draftGuide &&
                 (draftGuide.axis === 'x' ? (
                   <Line
-                    points={[draftGuide.position, -40, draftGuide.position, height + 40]}
+                    points={[draftGuide.position, -40, draftGuide.position, ph + 40]}
                     stroke={GUIDE_COLOR}
                     strokeWidth={1 / zoom}
                     dash={[6 / zoom, 4 / zoom]}
@@ -851,7 +1086,7 @@ export default function CanvasStage() {
                   />
                 ) : (
                   <Line
-                    points={[-40, draftGuide.position, width + 40, draftGuide.position]}
+                    points={[-40, draftGuide.position, pw + 40, draftGuide.position]}
                     stroke={GUIDE_COLOR}
                     strokeWidth={1 / zoom}
                     dash={[6 / zoom, 4 / zoom]}
@@ -901,8 +1136,8 @@ export default function CanvasStage() {
       {/* v0.3.1: rulers overlay (desktop) */}
       {showRulers && containerSize.w > 0 && (
         <Rulers
-          width={width}
-          height={height}
+          width={pw}
+          height={ph}
           zoom={zoom}
           pan={pan}
           containerW={containerSize.w}
@@ -919,31 +1154,153 @@ export default function CanvasStage() {
         />
       )}
 
+      {/* v0.15 (R1): rich-text editing — floating selection toolbar */}
+      {editingText && textareaStyle && (editingText.curve ?? 0) === 0 && (
+        <div
+          className="cv-rich-toolbar"
+          role="toolbar"
+          aria-label="Rich text formatting"
+          data-testid="rich-toolbar"
+          style={{
+            left: Math.max(8, pan.x + editingText.x * zoom),
+            top: Math.max(8, pan.y + editingText.y * zoom - 46),
+          }}
+          onMouseDown={(e) => {
+            // keep the textarea's selection & focus — but never block the
+            // native colour picker's own activation
+            if (!(e.target as HTMLElement).closest('input')) e.preventDefault()
+          }}
+        >
+          <button className="cv-tbtn" title="Bold" aria-label="Bold selection" data-active={selState?.bold === 'all' ? 'true' : undefined} disabled={!hasSelRange} onClick={() => applyRichStyle({ bold: selState?.bold !== 'all' })}>
+            <Bold size={14} />
+          </button>
+          <button className="cv-tbtn" title="Italic" aria-label="Italic selection" data-active={selState?.italic === 'all' ? 'true' : undefined} disabled={!hasSelRange} onClick={() => applyRichStyle({ italic: selState?.italic !== 'all' })}>
+            <Italic size={14} />
+          </button>
+          <button className="cv-tbtn" title="Underline" aria-label="Underline selection" data-active={selState?.underline === 'all' ? 'true' : undefined} disabled={!hasSelRange} onClick={() => applyRichStyle({ underline: selState?.underline !== 'all' })}>
+            <Underline size={14} />
+          </button>
+          <button className="cv-tbtn" title="Strikethrough" aria-label="Strikethrough selection" data-active={selState?.strike === 'all' ? 'true' : undefined} disabled={!hasSelRange} onClick={() => applyRichStyle({ strike: selState?.strike !== 'all' })}>
+            <Strikethrough size={14} />
+          </button>
+          <label className="cv-tbtn" title="Colour" aria-label="Colour selection" style={{ position: 'relative', overflow: 'hidden' }}>
+            <input
+              type="color"
+              className="cv-rich-color-input"
+              aria-label="Rich text colour"
+              value={typeof selState?.color === 'string' ? selState.color : '#FFFFFF'}
+              onChange={(e) => applyRichStyle({ color: e.target.value })}
+            />
+          </label>
+          <button className="cv-tbtn" title="Link" aria-label="Link selection" data-active={selState?.link ? 'true' : undefined} onClick={() => { setLinkDraft(typeof selState?.link === 'string' ? selState.link : ''); setLinkOpen((o) => !o) }}>
+            <Link2 size={14} />
+          </button>
+          <button className="cv-tbtn" title="Clear styling" aria-label="Clear styling" disabled={!hasSelRange} onClick={() => applyRichStyle({ bold: false, italic: false, underline: false, strike: false, color: null, link: null })}>
+            <X size={14} />
+          </button>
+          {linkOpen && (
+            <span className="cv-rich-link-pop" role="dialog" aria-label="Link editor">
+              <input
+                aria-label="Link URL"
+                placeholder="https://…"
+                value={linkDraft}
+                onChange={(e) => setLinkDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    applyRichStyle({ link: linkDraft })
+                    setLinkOpen(false)
+                  }
+                  e.stopPropagation()
+                }}
+              />
+              <button className="cv-tbtn" title="Apply link" aria-label="Apply link" onClick={() => { applyRichStyle({ link: linkDraft }); setLinkOpen(false) }}>
+                <Check size={14} />
+              </button>
+              <button className="cv-tbtn" title="Remove link" aria-label="Remove link" disabled={selState?.link == null} onClick={() => { applyRichStyle({ link: null }); setLinkOpen(false) }}>
+                <X size={14} />
+              </button>
+            </span>
+          )}
+        </div>
+      )}
+
       {/* text editing overlay */}
       {editingText && textareaStyle && (
-        <textarea
-          className="cv-textarea-overlay"
-          style={textareaStyle}
-          value={editValue}
-          autoFocus
-          onChange={(e) => {
-            setEditValue(e.target.value)
-            useEditorStore.getState().updateElementsLive([editingText.id], { text: e.target.value })
-          }}
-          onBlur={() => void commitEditText()}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault()
+        <>
+          {editSpans && (
+            <div
+              className="cv-rich-mirror"
+              aria-hidden="true"
+              data-testid="rich-mirror"
+              style={{ ...textareaStyle, outline: 'none', color: editingText.fill }}
+            >
+              {editSpans.map((s, i) => {
+                let node: React.ReactNode = s.text
+                if (s.bold) node = <strong>{node}</strong>
+                if (s.italic) node = <em>{node}</em>
+                const color = s.color ?? (s.link ? LINK_COLOR : undefined)
+                const decor = [s.underline ? 'underline' : '', s.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+                if (color || decor || s.link) {
+                  node = (
+                    <span style={{ color, textDecoration: decor || (s.link ? 'underline' : undefined) }}>
+                      {node}
+                    </span>
+                  )
+                }
+                return <span key={i}>{node}</span>
+              })}
+            </div>
+          )}
+          <textarea
+            ref={textAreaRef}
+            className={`cv-textarea-overlay${editSpans ? ' cv-rich-editing' : ''}`}
+            style={editSpans
+              ? // v0.35.1 (D10): `color` keeps the element's real fill so the
+                // native spellcheck squiggle renders; the glyphs hide via the
+                // .cv-rich-editing class (-webkit-text-fill-color), because
+                // React drops WebkitTextFillColor from inline style objects
+                { ...textareaStyle, color: editingText.fill, caretColor: editingText.fill }
+              : textareaStyle}
+            value={editValue}
+            autoFocus
+            spellCheck
+            onChange={(e) => {
+              const v = e.target.value
+              const prev = textEditRef.current
+              const nextSpans = reconcileSpans(prev.spans, prev.value, v)
+              textEditRef.current = { value: v, spans: nextSpans }
+              setEditValue(v)
+              setEditSpans(nextSpans)
+              useEditorStore.getState().updateElementsLive([editingText.id], { text: v, spans: nextSpans })
+            }}
+            onSelect={(e) => {
+              const ta = e.currentTarget
+              setHasSelRange(ta.selectionStart !== ta.selectionEnd)
+              setSelState(styleStateInRange(textEditRef.current.spans, textEditRef.current.value, ta.selectionStart, ta.selectionEnd))
+            }}
+            onBlur={(e) => {
+              // v0.15 (R1): focus moving INTO the floating toolbar (colour
+              // picker, link popover input) is not an editing-session exit
+              // — only a blur outside the whole overlay commits
+              const related = e.relatedTarget as HTMLElement | null
+              if (related && related.closest('.cv-rich-toolbar')) return
               void commitEditText()
-            }
-            e.stopPropagation()
-          }}
-          onFocus={(e) => {
-            const len = e.target.value.length
-            e.target.setSelectionRange(len, len)
-          }}
-          aria-label="Edit text"
-        />
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                void commitEditText()
+              }
+              e.stopPropagation()
+            }}
+            onFocus={(e) => {
+              const len = e.target.value.length
+              e.target.setSelectionRange(len, len)
+            }}
+            aria-label="Edit text"
+          />
+        </>
       )}
 
       {/* v0.6: table cell editing overlay */}
@@ -953,6 +1310,7 @@ export default function CanvasStage() {
           style={cellStyle}
           value={editValue}
           autoFocus
+          spellCheck
           onChange={(e) => {
             setEditValue(e.target.value)
             // live-update the cell so the rest of the table reflects typing

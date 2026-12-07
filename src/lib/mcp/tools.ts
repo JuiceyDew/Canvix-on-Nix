@@ -8,20 +8,28 @@ import type { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { safeFetch } from './ssrf-guard'
 import { FONTS } from '@/lib/editor-utils'
+import { getSiteFonts } from '@/lib/fonts/site-fonts'
 import { isImageFilterId } from '@/lib/image-filters'
 import { exportPageToSVG } from '@/lib/svg-export'
 import { magicAnimatePage, clearPageAnimations } from '@/lib/animations'
-import { hasProvider, getZAI, recordUsage, rateLimit } from '@/lib/ai/provider'
+import { hasProvider, getClientForSlot, getClientForSlotForUser, recordUsage, rateLimit } from '@/lib/ai/provider'
+import type { McpAuth } from './server'
 import {
   createTextElement,
   createShapeElement,
   createImageElement,
   createTableElement,
   createEmbedElement,
+  createChartElement,
   createPage,
   type AnyElement,
   type PageData,
+  type ChartKind,
 } from '@/lib/types'
+import { isChartKind, sanitizeChartLabels, sanitizeChartSeries, clampChartHole, CHART_PALETTE } from '@/lib/chart-geometry'
+import { normalizeSpans } from '@/lib/rich-text'
+import { normalizeGrounding, visionGroundPrompt } from './vision-ground'
+import { DEFAULT_VISION_MODEL } from '@/lib/ai/provider'
 
 export const SERVER_VERSION = '0.6.1'
 
@@ -34,7 +42,10 @@ export const SERVER_VERSION = '0.6.1'
 // next.config.ts pins it into the standalone trace for self-hosters.
 // Callers must all degrade gracefully when this returns null.
 
-type SharpModule = typeof import('sharp')
+// sharp 0.35 ships dual types: under `moduleResolution: bundler` the ESM
+// namespace carries the callable on `.default` — index it out so the type
+// is the callable constructor, not the namespace.
+type SharpModule = (typeof import('sharp'))['default']
 let sharpCache: SharpModule | null | undefined
 
 export async function loadSharp(): Promise<SharpModule | null> {
@@ -131,15 +142,31 @@ function isHttpsUrl(u: unknown): u is string {
 
 const AGENT_ACTOR = 'agent:mcp'
 
-async function getDesign(designId: string) {
+/** Owner scoping for the BYO-MCP user rail (v0.25).
+ *  Null = operator rail (unscoped, historical). */
+export type OwnerScope = { ownerId: string } | null
+
+/**
+ * Fetch one design the caller may act on. Operator rail: any design
+ * (historical). User rail: the key owner's own designs only — a
+ * user token can never read or mutate someone else's work, even by
+ * guessing ids (same isolation the v1 REST rail enforces).
+ */
+async function getDesign(designId: string, scope: OwnerScope = null, opts: { allowTrashed?: boolean } = {}) {
   const design = await db.design.findUnique({ where: { id: designId } })
-  if (!design || design.deletedAt) return null
+  if (!design) return null
+  if (design.deletedAt && !opts.allowTrashed) return null
+  if (scope && design.ownerId !== scope.ownerId) return null
   return design
 }
 
-async function saveDesign(designId: string, pages: PageData[]): Promise<void> {
-  await db.design.update({
-    where: { id: designId },
+async function saveDesign(designId: string, pages: PageData[], scope: OwnerScope = null): Promise<void> {
+  // user rail: the write is re-scoped at the DB (updateMany + ownerId)
+  // so an id swap between getDesign and save can never leak a write
+  // onto someone else's design; 0 rows updated = silently no-op.
+  const where = scope ? { id: designId, ownerId: scope.ownerId } : { id: designId }
+  await db.design.updateMany({
+    where,
     data: {
       pages: pages as unknown as object,
       updatedAt: new Date(),
@@ -196,6 +223,10 @@ function summarizeElement(el: AnyElement) {
     base.kind = el.kind
   } else if (el.type === 'frame') {
     base.hasImage = Boolean(el.src)
+  } else if (el.type === 'chart') {
+    base.kind = el.kind
+    base.labels = el.labels.slice(0, 12)
+    base.series = el.series.map((sr) => ({ name: sr.name, values: sr.values.slice(0, 12) }))
   }
   return base
 }
@@ -208,6 +239,10 @@ function pageTextContent(page: PageData): string[] {
     if (el.type === 'text') out.push(el.text)
     if (el.type === 'table') out.push(...el.cells.map((c) => c.text).filter((t) => t.trim()))
     if (el.type === 'embed' && el.title) out.push(el.title)
+    if (el.type === 'chart') {
+      out.push(...el.labels.filter(Boolean))
+      out.push(...el.series.map((sr) => sr.name).filter(Boolean))
+    }
     if (el.type === 'group') {
       for (const c of el.children) {
         if (c.type === 'text' && c.visible) out.push(c.text)
@@ -263,10 +298,23 @@ function originOf(req: Pick<NextRequest, 'headers'>): string {
 export interface ToolDeps {
   /** only headers are used (origin resolution for edit URLs) */
   req: Pick<NextRequest, 'headers'>
+  /**
+   * v0.25 (BYO-MCP): who is calling. 'operator' keeps the historical
+   * unscoped view (CANVIX_MCP_TOKEN); 'user' scopes every design read
+   * and write to the key owner's own rows — the same footprint the v1
+   * REST rail gives a cvx_ key. Defaults to operator so existing
+   * callers (tests, older deployments) behave exactly as before.
+   */
+  auth?: McpAuth
 }
 
 export function buildTools(deps: ToolDeps): ToolDef[] {
   const origin = originOf(deps.req)
+  // user rail: tools only see/modify the owner's designs; designs the
+  // agent creates are attributed to the owner (ownerId) so they land
+  // in the owner's dashboard, not the anonymous commons.
+  const ownerFilter = deps.auth?.kind === 'user' && deps.auth.userId ? { ownerId: deps.auth.userId } : undefined
+  const asOwner = ownerFilter ? { ownerId: deps.auth!.userId! } : {}
 
   // ── discovery ─────────────────────────────────────────────
 
@@ -320,7 +368,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     handler: async (args) => {
       const query = asString(args.query, '').toLowerCase()
       const designs = await db.design.findMany({
-        where: { deletedAt: null },
+        where: ownerFilter ? { deletedAt: null, ...ownerFilter } : { deletedAt: null },
         select: { id: true, name: true, width: true, height: true, updatedAt: true, pages: true },
         take: 40,
         orderBy: { updatedAt: 'desc' },
@@ -352,7 +400,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     },
     handler: async (args) => {
       const id = asString(args.design_id)
-      const design = await getDesign(id)
+      const design = await getDesign(id, ownerFilter ?? null)
       if (!design) return fail(`Design "${id}" was not found.`)
       const pages = parsePages(design)
       return ok({
@@ -384,7 +432,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
       required: ['design_id'],
     },
     handler: async (args) => {
-      const design = await getDesign(asString(args.design_id))
+      const design = await getDesign(asString(args.design_id), ownerFilter ?? null)
       if (!design) return fail('Design not found.')
       const pages = parsePages(design)
       return ok({
@@ -425,6 +473,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
             height: template.height,
             pages: (pages.length ? pages : [createPage()]) as object,
             source: `template:${template.slug}`,
+            ...asOwner,
           },
         })
         return ok({ design_id: design.id, name, width: design.width, height: design.height, fromTemplate: template.slug, editUrl: editUrl(design.id, origin) })
@@ -432,7 +481,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
       const width = clamp(asInt(args.width, 1080), 40, 8000)
       const height = clamp(asInt(args.height, 1080), 40, 8000)
       const design = await db.design.create({
-        data: { name, width, height, pages: [createPage()] as unknown as object, source: 'mcp' },
+        data: { name, width, height, pages: [createPage()] as unknown as object, source: 'mcp', ...asOwner },
       })
       return ok({ design_id: design.id, name, width, height, pageCount: 1, editUrl: editUrl(design.id, origin) })
     },
@@ -455,12 +504,21 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     handler: async (args) => {
       const query = asString(args.query).slice(0, 2000)
       if (query.length < 4) return fail('Provide a design brief ("query"), e.g. "Instagram post for a coffee shop launch — warm palette".')
-      const zai = await getZAI()
-      if (!zai) {
+      // BYO-MCP: user tokens resolve the OWNER's BYOK providers first
+      // (their keys pay for the generation); operator tokens keep the
+      // instance-wide chain, exactly as before.
+      const authUserId = deps.auth?.kind === 'user' ? deps.auth.userId : null
+      const ctx = authUserId
+        ? await getClientForSlotForUser('text', authUserId)
+        : await getClientForSlot('text')
+      if (!ctx) {
         await recordUsage('assistant', 'local', false).catch(() => undefined)
         return fail(
-          'generate_design requires an AI provider configured on the server (set ZAI_API_KEY or a .z-ai-config file). ' +
-            'Without a provider you can still create designs from templates: list_templates → create_design → add_text/add_shape.'
+          authUserId
+            ? 'generate_design needs an AI provider: save your own in Settings → AI providers (bring your own key), or ask the operator to configure one. ' +
+              'Without a provider you can still create designs from templates: list_templates → create_design → add_text/add_shape.'
+            : 'generate_design requires an AI provider configured on the server (add one in /admin, set ZAI_API_KEY, or ship a .z-ai-config file). ' +
+              'Without a provider you can still create designs from templates: list_templates → create_design → add_text/add_shape.'
         )
       }
       const rl = rateLimit('mcp-generate', deps.req, 6, 60)
@@ -485,13 +543,13 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
       ].join('\n')
 
       try {
-        const raw = await completeGeneration(zai, system, `Design brief: ${query}\nPage size: ${width}x${height}px`)
+        const raw = await completeGeneration(ctx, system, `Design brief: ${query}\nPage size: ${width}x${height}px`)
         if (!raw) return fail('The AI reply was not parseable JSON after one retry. Try rephrasing the brief.')
         const parsed = raw as Record<string, unknown>
         const spec = normalizeGeneratedDesign(parsed, width, height)
         const name = (asString(args.name, '') || asString(parsed.name, 'Generated design')).slice(0, 80) || 'Generated design'
         const design = await db.design.create({
-          data: { name, width: spec.width, height: spec.height, pages: spec.pages as unknown as object, source: 'ai:mcp' },
+          data: { name, width: spec.width, height: spec.height, pages: spec.pages as unknown as object, source: 'ai:mcp', ...asOwner },
         })
         await recordUsage('assistant', 'zai', true)
         return ok({
@@ -518,13 +576,13 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     designId: string,
     fn: (pages: PageData[], width: number, height: number) => { pages: PageData[]; summary: Record<string, unknown> } | null
   ): Promise<ToolResult> {
-    const design = await getDesign(designId)
+    const design = await getDesign(designId, ownerFilter ?? null)
     if (!design) return fail(`Design "${designId}" was not found.`)
     const pages = parsePages(design)
     if (!pages.length) return fail('This design has no pages yet — call it once via the editor (or create_design from a template) so a page exists.')
     const result = fn(pages, design.width, design.height)
     if (!result) return fail('Nothing to change — check your arguments (page index, element id…).')
-    await saveDesign(designId, result.pages)
+    await saveDesign(designId, result.pages, ownerFilter ?? null)
     return ok({ ok: true, design_id: designId, ...result.summary })
   }
 
@@ -728,6 +786,102 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     },
   }
 
+  const addChart: ToolDef = {
+    name: 'add_chart',
+    description:
+      'Add a native data-bound chart element (bar/line/donut/scatter) to a design page. Series data stays editable in the editor toolbar and via update_element. Scatter uses flat [x,y,...] point arrays and no labels; the other kinds take one value per label.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        design_id: { type: 'string' },
+        page: { type: 'number', minimum: 0 },
+        kind: { type: 'string', enum: ['bar', 'line', 'donut', 'scatter'] },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        width: { type: 'number' },
+        height: { type: 'number' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Category labels (bar/line/donut; omit for scatter)' },
+        series: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              color: { type: 'string', description: 'hex colour, e.g. #7630D7' },
+              values: { type: 'array', items: { type: 'number' } },
+            },
+          },
+          description: 'Data series (max 6); values follow the kind shape. Omit for sensible sample data.',
+        },
+        bar_mode: { type: 'string', enum: ['group', 'stack'] },
+        hole: { type: 'number', minimum: 0, maximum: 0.85, description: 'donut inner-radius ratio' },
+        smooth: { type: 'boolean' },
+        show_grid: { type: 'boolean' },
+        show_values: { type: 'boolean' },
+        show_legend: { type: 'boolean' },
+      },
+      required: ['design_id', 'kind'],
+    },
+    handler: async (args) => {
+      const designId = asString(args.design_id)
+      const kindRaw = asString(args.kind)
+      if (!isChartKind(kindRaw)) return fail('kind must be one of bar | line | donut | scatter.')
+      const kind = kindRaw as ChartKind
+      const scatter = kind === 'scatter'
+      let labels = args.labels !== undefined ? sanitizeChartLabels(args.labels) : []
+      let seriesIn = args.series !== undefined ? sanitizeChartSeries(args.series, scatter) : []
+      // friendly completion: labels without series → one sample series;
+      // series without labels → Item N categories (non-scatter kinds)
+      if (!scatter && labels.length > 0 && seriesIn.length === 0) {
+        seriesIn = [{ name: 'Series 1', color: CHART_PALETTE[0], values: labels.map((_, i) => 20 + i * 5) }]
+      }
+      if (!scatter && labels.length === 0 && seriesIn.length > 0) {
+        const n = Math.max(1, ...seriesIn.map((sr) => sr.values.length))
+        labels = Array.from({ length: n }, (_, i) => `Item ${i + 1}`)
+      }
+      const hasData = seriesIn.length > 0 && (scatter || labels.length > 0)
+      return mutateDesign(designId, (pages, w, h) => {
+        const pageIndex = clamp(asInt(args.page, 0), 0, pages.length - 1)
+        const page = pageAt(pages, pageIndex)
+        if (!page) return null
+        const chartW = clamp(asNumber(args.width, kind === 'donut' ? 380 : 560), 120, w)
+        const chartH = clamp(asNumber(args.height, kind === 'donut' ? 380 : 360), 120, h)
+        const el = createChartElement(kind, {
+          x: clamp(asNumber(args.x, (w - chartW) / 2), -w, w),
+          y: clamp(asNumber(args.y, h * 0.3), -h, h),
+          width: chartW,
+          height: chartH,
+          ...(hasData
+            ? {
+                labels,
+                series: seriesIn.map((sr, i) => ({
+                  ...sr,
+                  color: /^#[0-9a-fA-F]{3,8}$/.test(sr.color) ? sr.color : CHART_PALETTE[i % CHART_PALETTE.length],
+                })),
+              }
+            : {}),
+          ...(args.bar_mode !== undefined ? { barMode: args.bar_mode === 'stack' ? ('stack' as const) : ('group' as const) } : {}),
+          ...(args.hole !== undefined ? { hole: clampChartHole(args.hole) } : {}),
+          ...(args.smooth !== undefined ? { smooth: args.smooth === true } : {}),
+          ...(args.show_grid !== undefined ? { showGrid: args.show_grid === true } : {}),
+          ...(args.show_values !== undefined ? { showValues: args.show_values === true } : {}),
+          ...(args.show_legend !== undefined ? { showLegend: args.show_legend === true } : {}),
+        })
+        const next = pages.map((p, i) => (i === pageIndex ? { ...p, elements: [...p.elements, el] } : p))
+        return {
+          pages: next,
+          summary: {
+            added: `chart (${kind})`,
+            element_id: el.id,
+            page: pageIndex,
+            labels: el.labels.length,
+            series: el.series.map((sr) => sr.name),
+          },
+        }
+      })
+    },
+  }
+
   const addEmbed: ToolDef = {
     name: 'add_embed',
     description: 'Add an embed link card (YouTube / Google Maps / generic link) to a design page. The card is native vector content that opens the URL in previews and shared views.',
@@ -863,6 +1017,43 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     },
   }
 
+  // ── lifecycle (v0.31.3, issue #88 wishlist #5a) ────────────
+
+  const deleteDesign: ToolDef = {
+    name: 'delete_design',
+    description:
+      'Delete a design. Default moves it to Trash (hidden from every tool, recoverable in the dashboard); permanent: true removes it for good together with its version snapshots — use that to clean up automated drafts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        design_id: { type: 'string', description: 'Design id (from search_designs / create_design)' },
+        permanent: { type: 'boolean', description: 'Delete permanently incl. version snapshots (default false = Trash)' },
+      },
+      required: ['design_id'],
+    },
+    handler: async (args) => {
+      const designId = asString(args.design_id)
+      if (!designId) return fail('design_id is required.')
+      const permanent = args.permanent === true
+      // permanent can also clear an already-trashed draft (dashboard
+      // semantics); plain trash only sees live designs
+      const design = await getDesign(designId, ownerFilter ?? null, { allowTrashed: permanent })
+      if (!design) return fail(`Design "${designId}" was not found.`)
+      // user rail: the write is re-scoped at the DB (the saveDesign
+      // pattern) so an id swap between getDesign and the delete can
+      // never remove someone else's design; 0 rows = not found.
+      const where = ownerFilter ? { id: designId, ownerId: deps.auth!.userId! } : { id: designId }
+      if (permanent) {
+        const gone = await db.design.deleteMany({ where })
+        if (!gone.count) return fail(`Design "${designId}" was not found.`)
+        return ok({ ok: true, design_id: designId, permanent: true })
+      }
+      const trashed = await db.design.updateMany({ where, data: { deletedAt: new Date() } })
+      if (!trashed.count) return fail(`Design "${designId}" was not found.`)
+      return ok({ ok: true, design_id: designId, trashed: true })
+    },
+  }
+
   const animatePage: ToolDef = {
     name: 'animate_page',
     description:
@@ -911,7 +1102,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     handler: async (args) => {
       const designId = asString(args.design_id)
       const format = asEnum(args.format, ['svg', 'png', 'json'] as const, 'svg')
-      const design = await getDesign(designId)
+      const design = await getDesign(designId, ownerFilter ?? null)
       if (!design) return fail(`Design "${designId}" was not found.`)
       const pages = parsePages(design)
       if (!pages.length) return fail('This design has no pages yet — add elements first.')
@@ -983,7 +1174,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
       const designId = asString(args.design_id)
       const body = asString(args.body).slice(0, 500)
       if (!body.trim()) return fail('body must not be empty.')
-      const design = await getDesign(designId)
+      const design = await getDesign(designId, ownerFilter ?? null)
       if (!design) return fail(`Design "${designId}" was not found.`)
       const pages = parsePages(design)
       const pageIndex = clamp(asInt(args.page, 0), 0, Math.max(0, pages.length - 1))
@@ -1025,7 +1216,7 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
       required: ['design_id'],
     },
     handler: async (args) => {
-      const design = await getDesign(asString(args.design_id))
+      const design = await getDesign(asString(args.design_id), ownerFilter ?? null)
       if (!design) return fail('Design not found.')
       const comments = await db.comment.findMany({
         where: { designId: design.id },
@@ -1053,12 +1244,113 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
 
   // ── misc ───────────────────────────────────────────────────
 
+  // v0.19 (Wave 4): canvas-screenshot vision grounding — the agent's
+  // eyes. Feed it a page screenshot (the editor's PNG export, or any
+  // capture) and get a grounded element inventory with pixel
+  // coordinates it can act on via update_element/add_*.
+  const visionGround: ToolDef = {
+    name: 'vision_ground',
+    description:
+      'Analyze a canvas/page SCREENSHOT with the vision provider and return a grounded element inventory: what is visible, ' +
+      'where (normalized 0..1 bounds AND page-pixel boxes), in what colors. Use it to reason about layout before acting with ' +
+      'update_element / add_text / add_shape, or to answer "what does this design look like". Requires the vision slot provider. ' +
+      'Input: image (dataURL) + optional width/height of the page the screenshot shows (for pixel mapping) + optional question (focus).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        image: { type: 'string', description: 'PNG/JPEG dataURL of the canvas screenshot' },
+        width: { type: 'number', minimum: 1, maximum: 8000, description: 'Page width in px (default 1080)' },
+        height: { type: 'number', minimum: 1, maximum: 8000, description: 'Page height in px (default 1080)' },
+        question: { type: 'string', description: 'Optional focus, e.g. "where is the headline?"' },
+      },
+      required: ['image'],
+    },
+    handler: async (args) => {
+      const image = asString(args.image)
+      if (!image || !/^data:image\/(png|jpeg|webp);base64,/.test(image)) {
+        return fail('Provide a PNG/JPEG/WebP dataURL screenshot in `image`.')
+      }
+      if (image.length > 8 * 1024 * 1024) return fail('Screenshot too large — max ~6 MB.')
+      // BYO-MCP: user tokens resolve the owner's BYOK vision slot first
+      const visionAuthUserId = deps.auth?.kind === 'user' ? deps.auth.userId : null
+      const ctx = visionAuthUserId ? await getClientForSlotForUser('vision', visionAuthUserId) : await getClientForSlot('vision')
+      if (!ctx) {
+        return fail(
+          visionAuthUserId
+            ? 'vision_ground needs a vision-capable provider: save your own in Settings → AI providers (bring your own key), or ask the operator to configure one. ' +
+              'Without vision you can still read design structure with get_design_content.'
+            : 'vision_ground requires a vision-slot provider configured on the server (add one in /admin). ' +
+              'Without vision you can still read design structure with get_design_content.',
+        )
+      }
+      const rl = rateLimit('mcp-vision', deps.req, 6, 60)
+      if (!rl.ok) return fail('Rate limit reached — try again in a minute.')
+      const width = clamp(asInt(args.width, 1080), 1, 8000)
+      const height = clamp(asInt(args.height, 1080), 1, 8000)
+      const question = asString(args.question).slice(0, 200)
+
+      try {
+        const completion = await ctx.zai.chat.completions.createVision({
+          model: ctx.model ?? DEFAULT_VISION_MODEL,
+          messages: [
+            { role: 'system', content: visionGroundPrompt(question) },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Ground this canvas screenshot now.' },
+                { type: 'image_url', image_url: { url: image } },
+              ],
+            },
+          ],
+          thinking: { type: 'disabled' },
+        })
+        const raw = completion.choices[0]?.message?.content ?? ''
+        const start = raw.indexOf('{')
+        const end = raw.lastIndexOf('}')
+        let parsed: unknown = null
+        if (start !== -1 && end > start) {
+          try {
+            parsed = JSON.parse(raw.slice(start, end + 1))
+          } catch {
+            parsed = null
+          }
+        }
+        if (!parsed) {
+          await recordUsage('vision_ground', ctx.label ?? ctx.source ?? 'vision', false).catch(() => undefined)
+          return fail('The vision reply was not parseable JSON. Try a cleaner screenshot.')
+        }
+        const grounding = normalizeGrounding(parsed, width, height)
+        await recordUsage('vision_ground', ctx.label ?? ctx.source ?? 'vision', true).catch(() => undefined)
+        return ok({ ...grounding, note: 'bounds are fractions; px boxes assume the width/height you supplied.' })
+      } catch (err) {
+        await recordUsage('vision_ground', ctx.label ?? ctx.source ?? 'vision', false).catch(() => undefined)
+        return fail(`Vision grounding failed: ${err instanceof Error ? err.message.slice(0, 200) : 'unknown error'}`)
+      }
+    },
+  }
+
   const listFonts: ToolDef = {
     name: 'list_fonts',
-    description: 'List the font families available in the editor (use with add_text / update_element).',
+    description: 'List the font families available in the editor (use with add_text / update_element). Google-catalog families plus, on self-hosted deployments, the operator-registered site fonts (CANVIX_CUSTOM_FONTS).',
     inputSchema: { type: 'object', properties: {} },
     handler: async () => {
-      return ok({ count: FONTS.length, fonts: FONTS.map((f) => (typeof f === "string" ? f : f.family)) })
+      // v0.31.4 (issue #127): operator-registered site fonts surface
+      // here too — agents designing for a brand can pick them
+      const site = await getSiteFonts()
+      return ok({
+        count: FONTS.length + site.length,
+        fonts: FONTS.map((f) => (typeof f === 'string' ? f : f.family)),
+        ...(site.length
+          ? {
+              siteFonts: site.map((f) => ({
+                family: f.family,
+                category: f.category,
+                weights: Object.keys(f.weights).join(','),
+                source: 'operator-registered (CANVIX_CUSTOM_FONTS) — renders in the editor and embeds in PDF exports',
+              })),
+            }
+          : {}),
+      })
     },
   }
 
@@ -1067,12 +1359,20 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     description: 'Report server capabilities: Canvix version, AI provider availability, and how the server is secured.',
     inputSchema: { type: 'object', properties: {} },
     handler: async () => {
+      // user rail: BYOK first, then the instance chain — the same
+      // resolution generate_design uses, so the report is honest.
+      const authUserId = deps.auth?.kind === 'user' ? deps.auth.userId : null
+      const aiAvailable = authUserId ? (await getClientForSlotForUser('text', authUserId)) !== null : await hasProvider()
       return ok({
         server: 'canvix',
         version: SERVER_VERSION,
-        aiProvider: hasProvider() ? 'available (generate_design works)' : 'not configured (generate_design unavailable; all other tools work)',
+        aiProvider: aiAvailable
+          ? 'available (generate_design works)'
+          : authUserId
+            ? 'not configured — save your own key in Settings → AI providers (bring your own key), or ask the operator to add one; all other tools work'
+            : 'not configured (generate_design unavailable; all other tools work)',
         transport: 'streamable-http (stateless)',
-        auth: 'bearer token via CANVIX_MCP_TOKEN',
+        auth: authUserId ? `personal API key (user: ${deps.auth?.username ?? 'you'}) — tools are scoped to your own designs` : 'bearer token via CANVIX_MCP_TOKEN',
       })
     },
   }
@@ -1085,14 +1385,17 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
     getDesignContent,
     createDesign,
     generateDesign,
+    visionGround,
     addText,
     addShape,
     addImage,
     addTable,
+    addChart,
     addEmbed,
     setBackground,
     updateElement,
     deleteElement,
+    deleteDesign,
     animatePage,
     exportDesign,
     commentOnDesign,
@@ -1104,12 +1407,13 @@ export function buildTools(deps: ToolDeps): ToolDef[] {
 // ── patch sanitizer (whitelist per element type) ──────────────
 
 const COMMON_KEYS = new Set(['x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible', 'locked', 'name'])
-const TEXT_KEYS = new Set([...COMMON_KEYS, 'text', 'fontSize', 'fontFamily', 'bold', 'italic', 'underline', 'strike', 'uppercase', 'fill', 'align', 'lineHeight', 'letterSpacing', 'curve'])
+const TEXT_KEYS = new Set([...COMMON_KEYS, 'text', 'fontSize', 'fontFamily', 'bold', 'italic', 'underline', 'strike', 'uppercase', 'fill', 'align', 'lineHeight', 'letterSpacing', 'curve', 'spans'])
 const SHAPE_KEYS = new Set([...COMMON_KEYS, 'fill', 'stroke', 'strokeWidth', 'cornerRadius'])
 const IMAGE_KEYS = new Set([...COMMON_KEYS, 'src', 'radius', 'brightness', 'contrast', 'saturation', 'filter', 'filterIntensity'])
 const TABLE_KEYS = new Set([...COMMON_KEYS, 'rows', 'cols', 'cells', 'colWidths', 'rowHeight', 'borderColor', 'borderWidth', 'headerFill', 'textColor', 'fontSize', 'fontFamily'])
 const FRAME_KEYS = new Set([...COMMON_KEYS, 'frameShape', 'src', 'radius'])
 const EMBED_KEYS = new Set([...COMMON_KEYS, 'url', 'title', 'tint'])
+const CHART_KEYS = new Set([...COMMON_KEYS, 'kind', 'labels', 'series', 'barMode', 'hole', 'smooth', 'showGrid', 'showValues', 'showLegend', 'fill', 'textColor', 'fontSize'])
 
 function sanitizePatch(patch: Record<string, unknown>, el: AnyElement, pageW: number, pageH: number): Record<string, unknown> {
   const allowed =
@@ -1118,6 +1422,7 @@ function sanitizePatch(patch: Record<string, unknown>, el: AnyElement, pageW: nu
     : el.type === 'table' ? TABLE_KEYS
     : el.type === 'frame' ? FRAME_KEYS
     : el.type === 'embed' ? EMBED_KEYS
+    : el.type === 'chart' ? CHART_KEYS
     : el.type === 'line' ? new Set([...COMMON_KEYS, 'stroke', 'strokeWidth', 'dashed'])
     : SHAPE_KEYS
 
@@ -1152,6 +1457,14 @@ function sanitizePatch(patch: Record<string, unknown>, el: AnyElement, pageW: nu
       case 'title':
         out[key] = asString(value).slice(0, 500)
         break
+      // v0.15 (R1): rich text — runs are normalized against the possibly-
+      // patched text (patch {text, spans} lands atomically); a malformed
+      // array is dropped to null (flat), never stored, never corrupts text
+      case 'spans': {
+        const effectiveText = typeof out.text === 'string' ? out.text : ((el as { text?: string }).text ?? '')
+        out.spans = normalizeSpans(Array.isArray(value) ? (value as import('@/lib/types').TextSpan[]) : null, effectiveText)
+        break
+      }
       case 'fill':
       case 'stroke':
       case 'borderColor':
@@ -1177,6 +1490,26 @@ function sanitizePatch(patch: Record<string, unknown>, el: AnyElement, pageW: nu
       case 'url':
         out.url = isHttpsUrl(value) ? value : ((el as { url?: string }).url ?? '')
         break
+      // v0.14 (D7): chart data patches — series/labels run the same
+      // whitelisting as pastes; the effective kind decides the shape
+      case 'kind': {
+        if (isChartKind(value)) out.kind = value
+        break
+      }
+      case 'labels':
+        out.labels = sanitizeChartLabels(value)
+        break
+      case 'series': {
+        const effective = (out.kind ?? (el as { kind?: unknown }).kind) === 'scatter'
+        out.series = sanitizeChartSeries(value, effective)
+        break
+      }
+      case 'barMode':
+        out.barMode = value === 'stack' ? 'stack' : 'group'
+        break
+      case 'hole':
+        out.hole = clampChartHole(value)
+        break
       case 'fontFamily': {
         const f = asString(value, '')
         out.fontFamily = FONTS.some((x) => (typeof x === "string" ? x : x.family) === f) ? f : 'Inter'
@@ -1198,7 +1531,7 @@ function sanitizePatch(patch: Record<string, unknown>, el: AnyElement, pageW: nu
 
 /** Ask the model for the design JSON; repair common JSON flaws and retry once. */
 async function completeGeneration(
-  zai: NonNullable<Awaited<ReturnType<typeof getZAI>>>,
+  ctx: NonNullable<Awaited<ReturnType<typeof getClientForSlot>>>,
   system: string,
   user: string
 ): Promise<Record<string, unknown> | null> {
@@ -1209,14 +1542,16 @@ async function completeGeneration(
     ]
     // strict JSON mode (supported by the provider); fall back to plain text on error
     try {
-      const completion = await zai.chat.completions.create({
+      const completion = await ctx.zai.chat.completions.create({
+        ...(ctx.model ? { model: ctx.model } : {}),
         messages,
         thinking: { type: 'disabled' },
         response_format: { type: 'json_object' },
       } as never)
       return completion.choices[0]?.message?.content ?? ''
     } catch {
-      const completion = await zai.chat.completions.create({
+      const completion = await ctx.zai.chat.completions.create({
+        ...(ctx.model ? { model: ctx.model } : {}),
         messages,
         thinking: { type: 'disabled' },
       })

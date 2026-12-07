@@ -5,6 +5,55 @@ release is designed to upgrade with **one migration command**. This
 guide covers the routine path, jumping minors, and — the part most
 guides skip — how to roll back, with the honest database caveat.
 
+## v0.19.0 — Wave 4 (AI Power-Up)
+
+**No migration.** The two new element fields (`ImageElement.aiEntId`,
+`ImageElement.alt`) and the five new admin flags (plus the `video` slot) ride
+as additive, nullable data inside the existing document JSON and AppConfig
+rows — `npm run db:migrate:deploy` is a no-op and pre-v0.19 documents open
+byte-identically. Stored admin tables merge over the new feature defaults
+(all on). After deploying, restart as usual; nothing else to run.
+
+Operators with a vibes.ai-style `imageEdit` provider: the edit flow now
+forwards the provider's `image_ent_id` and surfaces the "only edits its own
+generations" refusal as a structured 422 — no configuration needed, but see
+`docs/AI-POWER-UP.md` for what changed and why. The new `video` slot is
+optional; the Videos panel's AI card hides itself until a provider is pinned
+to it.
+
+## v0.18.0 — Wave 3 (editor depth parity)
+
+**No migration.** Everything rides additive, nullable fields (shape
+`sides`/`numPoints`/`innerRatio`, image `maskShape`/`maskSides`/
+`maskInnerRatio`, text `autoFit`/`listStyle`/`direction`, per-page
+`width`/`height`/`notes`) — `npm run db:migrate:deploy` is a no-op and
+pre-v0.18 documents open unchanged. After deploying, restart as usual;
+nothing else to run.
+
+v0.18 also introduces the **boot-time template top-up**: on every
+start (Node runtime) the built-in template library reconciles itself
+into the database — new templates appear, nothing is deleted — so an
+instance that upgrades by `migrate deploy` alone (e.g. behind an
+auto-deployer) no longer serves a stale library. One `COUNT` query on
+a normal boot. Curate the library by hand instead? Set
+`CANVIX_TEMPLATE_SYNC=0` and use `npm run db:seed` when you want a
+refresh.
+
+## v0.17.0 — Wave 2 (assets & templates)
+
+One migration (`0011_wave2_assets_templates`): two new tables
+(`UserTemplate`, `BrandKitRecord`) and a nullable `Template.fields`
+column. Nothing existing is touched — upgrade-safe from any v0.16.x
+database. After deploying:
+
+```bash
+npm run db:setup
+```
+
+`migrate deploy` applies 0011 and the seed refreshes the template
+library from 110 to 366 designs (122 originals + Aurora/Ink variants
++ 12 smart templates). See `docs/ASSETS-AND-TEMPLATES.md`.
+
 ## How releases work
 
 - Versions are semver-ish patch streams (`0.11.0 → 0.11.8 → 0.12.0 …`);
@@ -57,7 +106,7 @@ Same six steps — nothing extra. Things worth knowing:
   limit, crossing that version changes your artifact size for the
   better).
 - **`npm run db:setup` is for fresh databases** (migrate + seed the
-  110 templates). On an existing database use `db:migrate:deploy` —
+  366-template library). On an existing database use `db:migrate:deploy` —
   setup would also re-seed templates that already exist (harmless but
   noisy).
 - The template library ships as code; upgrading may add new templates

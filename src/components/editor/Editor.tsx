@@ -9,14 +9,18 @@ import { readPastedElements, capturePastedImage, fileFromClipboard } from '@/lib
 import { TopBar } from './TopBar'
 import { LeftRail } from './LeftRail'
 import { ContextToolbar } from './PropertiesBar'
+import { MobilePropsSheet } from './MobilePropsSheet'
 import { PageBar } from './PageBar'
 import { ZoomControls } from './ZoomControls'
 import { PreviewOverlay } from './PreviewOverlay'
+import { PresenterOverlay } from './PresenterOverlay'
 import { TemplatesPanel } from './panels/TemplatesPanel'
 import { ElementsPanel } from './panels/ElementsPanel'
 import { TextPanel } from './panels/TextPanel'
 import { UploadsPanel } from './panels/UploadsPanel'
 import { PhotosPanel } from './panels/PhotosPanel'
+import { VideosPanel } from './panels/VideosPanel'
+import { AudioPanel } from './panels/AudioPanel'
 import { BrandPanel } from './panels/BrandPanel'
 import { ToolsPanel } from './panels/ToolsPanel'
 import { ProjectsPanel } from './panels/ProjectsPanel'
@@ -34,6 +38,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { toast } from '@/hooks/use-toast'
 import type { ImageElement, PageData } from '@/lib/types'
+import { ensureDocumentFonts } from '@/lib/fonts/loader'
 
 const CanvasStage = dynamic(() => import('./canvas/CanvasStage'), { ssr: false })
 
@@ -50,6 +55,8 @@ const PANEL_TITLES: Record<Exclude<PanelId, null>, string> = {
   brand: 'Brand',
   uploads: 'Uploads',
   photos: 'Photos',
+  videos: 'Videos',
+  audio: 'Audio',
   tools: 'Tools',
   projects: 'Projects',
   apps: 'Apps',
@@ -93,6 +100,8 @@ export default function Editor() {
   const dirty = useEditorStore((s) => s.dirty)
   const saving = useEditorStore((s) => s.saving)
   const version = useEditorStore((s) => s.version)
+  // v0.31.2 (issue #122): debounce dep — see the autosave effect below
+  const savedVersion = useEditorStore((s) => s.savedVersion)
   const isMobile = useIsMobile()
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const selectedIds = useEditorStore((s) => s.selectedIds)
@@ -129,6 +138,14 @@ export default function Editor() {
     }
   }, [])
 
+  // ── v0.17 (Wave 2): on-demand webfonts ─────────────────────
+  // The catalog is 369 families but only the historic 63 preload with
+  // first paint. Scan the open document (and any later mutation —
+  // template applies, pastes) so every used family renders correctly.
+  useEffect(() => {
+    ensureDocumentFonts(cropPages)
+  }, [cropPages])
+
   // ── autosave ───────────────────────────────────────────────
   // v0.9: view-only designs (owned by another account) never autosave —
   // the API would refuse with 403 anyway; skipping keeps the console
@@ -155,10 +172,14 @@ export default function Editor() {
   }, [])
 
   const save = useCallback(
-    async (withThumbnail: boolean) => {
+    async (withThumbnail: boolean): Promise<boolean> => {
       const state = useEditorStore.getState()
-      if (!state.designId || state.saving || state.readOnly) return
+      if (!state.designId || state.saving || state.readOnly) return false
       state.markSaving()
+      // v0.31.2 (issue #122): the version this request's snapshot was built
+      // from — the response below acknowledges exactly it, not whatever the
+      // store holds by then (edits made while this save is in flight)
+      const ackVersion = state.version
       try {
         let thumbnail: string | null = null
         if (withThumbnail) {
@@ -170,8 +191,19 @@ export default function Editor() {
           body: JSON.stringify({
             name: state.designName,
             pages: state.pages,
+            // v0.31.2 (issue #123): the canvas dimensions are document
+            // truth, saved like `name` — Magic Resize updates them in the
+            // store, and the save used to carry only the relaid pages, so
+            // the reopened canvas kept the old size with moved elements
+            width: state.width,
+            height: state.height,
             baseUpdatedAt: state.baseUpdatedAt,
             ...(thumbnail ? { thumbnail } : {}),
+            // v0.32.1: the apply flow's pending contract rides THIS save —
+            // the server normalizes it ('reject' mode: over-limit is
+            // refused, never weakened) and verifies it against the
+            // saved pages (proof, not a claim)
+            ...(state.aiPendingProvenance ? { aiProvenance: state.aiPendingProvenance } : {}),
           }),
         })
         if (!res.ok) throw new Error('save failed')
@@ -179,6 +211,21 @@ export default function Editor() {
           updatedAt?: string
           merged?: boolean
           pages?: PageData[]
+          aiProvenance?: unknown
+          aiProvenanceRejected?: string
+        }
+        // v0.32.1: the contract was stored or explicitly rejected —
+        // either way the pending payload is settled (a rejection is
+        // surfaced, never silently retried into a weakened store)
+        if (saved.aiProvenance !== undefined || saved.aiProvenanceRejected !== undefined) {
+          if (saved.aiProvenanceRejected) {
+            toast({
+              title: 'AI contract not saved',
+              description: saved.aiProvenanceRejected.slice(0, 160),
+              variant: 'destructive',
+            })
+          }
+          useEditorStore.getState().setAIPendingProvenance(null)
         }
         // v0.10: the server merged our pages with concurrent edits — adopt
         // the merged result (applying through the merge gate is a no-op for
@@ -195,10 +242,12 @@ export default function Editor() {
           })
         }
         useEditorStore.getState().setBaseUpdatedAt(saved.updatedAt ?? null)
-        useEditorStore.getState().markSaved()
+        useEditorStore.getState().markSaved(ackVersion)
+        return true
       } catch (err) {
         console.error('Autosave failed', err)
         useEditorStore.setState({ saving: false })
+        return false
       }
       // v0.10: keep the offline mirror fresh whether the save landed or not
       void persistOfflineDoc()
@@ -206,12 +255,17 @@ export default function Editor() {
     [persistOfflineDoc]
   )
 
-  // debounced autosave on changes
+  // debounced autosave on changes. v0.31.2 (issue #122): savedVersion is a
+  // dep on purpose — a save that completes while newer edits exist leaves
+  // dirty true, and this re-arms the follow-up timer. The old code's
+  // debounced attempt had fired into the in-flight guard while the first
+  // save was pending (a silent no-op), and markSaved then cleared dirty,
+  // so the second move was never persisted.
   useEffect(() => {
     if (!dirty || !designId) return
     const t = setTimeout(() => void save(true), 1600)
     return () => clearTimeout(t)
-  }, [dirty, designId, version, save])
+  }, [dirty, designId, version, save, savedVersion])
 
   // v0.10: offline mirror — persist the working document (debounced) on
   // every content mutation so a crash/reload/offline spell loses nothing
@@ -280,8 +334,12 @@ export default function Editor() {
       }
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        void save(true)
-        toast({ title: 'Design saved' })
+        // v0.31.2 (issue #122): success only after acknowledgment — the old
+        // optimistic toast claimed "saved" even when the in-flight guard
+        // skipped the save (or the request later failed)
+        void save(true).then((saved) => {
+          if (saved) toast({ title: 'Design saved' })
+        })
         return
       }
       if (mod && e.key.toLowerCase() === 'd') {
@@ -468,6 +526,8 @@ export default function Editor() {
       case 'text': return <TextPanel />
       case 'uploads': return <UploadsPanel />
       case 'photos': return <PhotosPanel />
+      case 'videos': return <VideosPanel />
+      case 'audio': return <AudioPanel />
       case 'brand': return <BrandPanel />
       case 'tools': return <ToolsPanel />
       case 'projects': return <ProjectsPanel />
@@ -482,7 +542,7 @@ export default function Editor() {
 
   return (
     <div className="h-screen w-full flex flex-col bg-[#0F1015] overflow-hidden">
-      <TopBar onSave={() => save(true)} onShortcuts={() => setShortcutsOpen(true)} />
+      <TopBar onSave={async () => { await save(true) }} onShortcuts={() => setShortcutsOpen(true)} />
       {readOnly && (
         <div className="flex items-center justify-center gap-2 bg-[#3B2A00] border-b border-[#F59E0B]/25 px-4 py-1.5 text-[12px] text-[#FBBF24]" role="status">
           <Eye size={13} /> View-only — this design belongs to another account. Sign in as its owner to edit it.
@@ -548,11 +608,14 @@ export default function Editor() {
         )}
       </div>
 
-      {/* mobile contextual action bar (canva mobile: bottom bar on selection) */}
+      {/* v0.35 (M2): bottom-sheet properties — the contextual toolbar's
+          full control set as a wrap-layout sheet (grab handle, element
+          title, close), replacing the old one-row horizontal scroll bar.
+          Selecting an element on phones shows everything at thumb size. */}
       {isMobile && selectedIds.length > 0 && (
-        <div className="fixed inset-x-0 bottom-14 z-40">
-          <ContextToolbar variant="mobile" />
-        </div>
+        <MobilePropsSheet>
+          <ContextToolbar variant="sheet" />
+        </MobilePropsSheet>
       )}
 
       {/* mobile rail */}
@@ -568,6 +631,8 @@ export default function Editor() {
       )}
 
       <PreviewOverlay />
+      {/* v0.18 (Wave 3): present with speaker notes */}
+      <PresenterOverlay />
 
       {/* v0.3.1: image crop dialog */}
       {cropElement && (

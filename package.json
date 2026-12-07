@@ -1,6 +1,6 @@
 {
   "name": "canvix",
-  "version": "0.14.3",
+  "version": "0.31.0",
   "private": false,
   "description": "Canvix — free & open-source graphic design tool. A community-built Canva alternative.",
   "scripts": {
@@ -15,6 +15,7 @@
     "db:migrate": "prisma migrate dev",
     "db:reset": "prisma migrate reset",
     "test": "vitest run",
+    "i18n:check": "node scripts/i18n-check.mjs",
     "test:watch": "vitest",
     "test:ui": "playwright test",
     "test:mcp": "bash scripts/mcp-e2e.sh",
@@ -40,47 +41,75 @@
     "@types/qrcode": "^1.5.6",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "jspdf": "^4.2.1",
-    "konva": "^10.3.2",
-    "lucide-react": "^0.525.0",
-    "next": "^16.1.1",
+    "konva": "^10.11.0",
+    "lucide-react": "^1.82.0",
+    "next": "^16.4.6",
     "pg-cloudflare": "^1.4.1",
     "prisma": "^6.16.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-konva": "^19.2.5",
-    "sharp": "^0.34.3",
-    "tailwind-merge": "^3.3.1",
+    "sharp": "^0.35.5",
+    "tailwind-merge": "^3.7.1",
     "z-ai-web-dev-sdk": "^0.0.18",
-    "zustand": "^5.0.6"
+    "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@netlify/plugin-nextjs": "^5.16.5",
-    "@opennextjs/cloudflare": "^1.0.0",
-    "@playwright/test": "^1.64.1",
+    "@netlify/plugin-nextjs": "^5.16.9",
+    "@opennextjs/cloudflare": "^1.20.19",
+    "@playwright/test": "^1.65.1",
     "@tailwindcss/postcss": "^4",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "bun-types": "^1.3.4",
+    "bun-types": "^1.4.5",
     "eslint": "^9",
-    "eslint-config-next": "^16.1.1",
+    "eslint-config-next": "^16.4.6",
+    "jsdom": "^31.0.1",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
     "tw-animate-css": "^1.3.5",
     "typescript": "^5",
-    "vitest": "^5.0.5",
-    "wrangler": "^4.0.0"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.168.0"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
   },
+  "overrides": {
+    "@imgly/background-removal": {
+      "zod": "^4.6.7"
+    },
+    "minimatch@^10.2.2": "^11.0.8",
+    "@node-minify/core": {
+      "glob": "^14.0.5"
+    },
+    "@node-minify/terser": {
+      "terser": "^5.51.3"
+    },
+    "@opennextjs/cloudflare": {
+      "glob": "^14.0.5"
+    },
+    "@prisma/config": {
+      "deepmerge-ts": "^8.0.2",
+      "effect": "^3.22.1"
+    },
+    "cross-spawn": "^7.1.0"
+  },
   "allowScripts": {
     "sharp@0.35.5": true,
-    "sharp@0.34.5": true,
     "workerd@1.20261023.1": true,
     "protobufjs@7.6.6": true,
     "unrs-resolver@1.12.2": true,
     "esbuild@0.28.2": true
-  }
+  },
+  "trustedDependencies": [
+    "protobufjs",
+    "@prisma/client",
+    "@prisma/engines",
+    "prisma",
+    "esbuild",
+    "workerd",
+    "sharp"
+  ]
 }

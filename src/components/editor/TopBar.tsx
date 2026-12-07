@@ -1,7 +1,8 @@
 'use client'
 
 import { useState } from 'react'
-import { Home, MessageCircle, Play, Share2, ChevronDown, Undo2, Redo2, Download, Github, Cloud, Check, Loader2, Ruler, History, Languages, Wand2, Zap, MousePointer2, Brush, Eye } from 'lucide-react'
+import { Home, MessageCircle, Play, Presentation, Share2, ChevronDown, Undo2, Redo2, Download, Cloud, Check, Loader2, Ruler, History, Languages, Wand2, Zap, MousePointer2, Brush, Eye, BookMarked } from 'lucide-react'
+import { Github } from '@/components/icons/BrandIcons'
 import { useAppStore } from '@/store/app-store'
 import { useEditorStore } from '@/store/editor-store'
 import { interactionMode } from '@/lib/editor-utils'
@@ -12,6 +13,7 @@ import { ExportDialog } from './ExportDialog'
 import { ResizeDialog } from './ResizeDialog'
 import { ShareDialog } from './ShareDialog'
 import { VersionHistoryDialog } from './VersionHistoryDialog'
+import { SaveAsTemplateDialog } from './SaveAsTemplateDialog'
 import { TranslateDialog } from './TranslateDialog'
 import { MagicLayersDialog } from './MagicLayersDialog'
 import { PresenceAvatars } from './PresenceAvatars'
@@ -55,6 +57,7 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
   const [shareOpen, setShareOpen] = useState(false)
   const [versionsOpen, setVersionsOpen] = useState(false)
   const [translateOpen, setTranslateOpen] = useState(false)
+  const [saveTplOpen, setSaveTplOpen] = useState(false)
   const [magicLayersOpen, setMagicLayersOpen] = useState(false)
 
   const item = 'h-10 px-3 rounded-xl text-white/95 hover:bg-white/15 transition-colors text-sm font-semibold flex items-center gap-1.5 select-none'
@@ -72,8 +75,33 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
         <Home size={19} />
       </Button>
 
+      {/* v0.31.4 (issue #126): the save state is a STATUS REGION in the
+          shared toolbar — it used to sit inside the design-name branch,
+          so selecting a layer swapped in the context toolbar and hid the
+          only save feedback while autosave ran */}
+      <span
+        aria-live="polite"
+        data-testid="save-status"
+        className="hidden md:inline-flex items-center gap-1 text-xs text-white/85 shrink-0"
+      >
+        {saving ? (
+          <>
+            <Loader2 size={12} className="animate-spin" /> Saving…
+          </>
+        ) : dirty ? (
+          <>
+            <Cloud size={12} /> Unsaved
+          </>
+        ) : savedAt ? (
+          <>
+            <Check size={12} /> All changes saved
+          </>
+        ) : null}
+      </span>
+
       {hasSelection ? (
-        /* context toolbar occupies the middle (desktop only; mobile gets the bottom bar) */
+        /* context toolbar occupies the middle (desktop only; mobile gets
+           the bottom-sheet properties — v0.35) */
         <div className="hidden md:flex flex-1 min-w-0 overflow-hidden">
           <ContextToolbar />
         </div>
@@ -108,6 +136,10 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
           </DropdownMenuItem>
           <DropdownMenuItem className="gap-2" onClick={() => setVersionsOpen(true)}>
             <History size={15} /> Version history
+          </DropdownMenuItem>
+          {/* v0.17 (Wave 2): save the open design as a reusable template */}
+          <DropdownMenuItem className="gap-2" onClick={() => setSaveTplOpen(true)}>
+            <BookMarked size={15} /> Save as template…
           </DropdownMenuItem>
           <DropdownMenuSeparator className="bg-white/10" />
           <DropdownMenuItem className="gap-2" onClick={() => setExportOpen(true)}>
@@ -158,7 +190,9 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {/* title + save state */}
+      {/* title — the save state lives in the shared status region
+          above (issue #126); this branch only renders when nothing
+          is selected */}
       <div className="flex items-center gap-2 min-w-0 ml-1">
         <input
           value={name}
@@ -170,21 +204,6 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
           maxLength={80}
           placeholder="Untitled design"
         />
-        <span className="hidden md:inline-flex items-center gap-1 text-xs text-white/85 shrink-0">
-          {saving ? (
-            <>
-              <Loader2 size={12} className="animate-spin" /> Saving…
-            </>
-          ) : dirty ? (
-            <>
-              <Cloud size={12} /> Unsaved
-            </>
-          ) : savedAt ? (
-            <>
-              <Check size={12} /> All changes saved
-            </>
-          ) : null}
-        </span>
       </div>
       </>
       )}
@@ -212,6 +231,16 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
         <button className={cn(item, 'hidden sm:flex')} onClick={() => setPreviewOpen(true)} aria-label="Preview design">
           <Play size={14} /> Preview
         </button>
+        {/* v0.18 (Wave 3): present with speaker notes */}
+        <button
+          className={cn(item, 'hidden md:flex')}
+          onClick={() => useEditorStore.getState().setPresentOpen(true)}
+          aria-label="Present with speaker notes"
+          title="Present with speaker notes"
+          data-testid="present-notes-button"
+        >
+          <Presentation size={14} /> Present
+        </button>
         <Button size="sm" className="btn-cv-white h-10 px-4 sm:px-5 gap-1.5 font-semibold" onClick={() => setShareOpen(true)}>
           <Share2 size={15} /> <span className="hidden sm:inline">Share</span>
         </Button>
@@ -224,6 +253,7 @@ export function TopBar({ onSave, onShortcuts }: { onSave: () => Promise<void>; o
       <ResizeDialog open={resizeOpen} onOpenChange={setResizeOpen} />
       <ShareDialog open={shareOpen} onOpenChange={setShareOpen} />
       <VersionHistoryDialog open={versionsOpen} onOpenChange={setVersionsOpen} />
+      <SaveAsTemplateDialog open={saveTplOpen} onOpenChange={setSaveTplOpen} />
       <TranslateDialog open={translateOpen} onOpenChange={setTranslateOpen} />
       <MagicLayersDialog open={magicLayersOpen} onOpenChange={setMagicLayersOpen} />
     </header>

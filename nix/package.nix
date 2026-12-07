@@ -2,22 +2,36 @@
   lib,
   buildNpmPackage,
   importNpmLock,
-  nodejs,
+  nodejs_22,
   bash,
   coreutils,
   gnugrep,
   makeWrapper,
   prisma-engines_6,
+  makeFontsConf,
+  dejavu_fonts,
+  liberation_ttf,
+  noto-fonts-color-emoji,
   src,
 }:
 
 let
   packageJson = lib.importJSON ../package.json;
+  # server-side PNG export (sharp → libvips → fontconfig) needs fonts that
+  # exist on every host, NixOS and the build sandbox included
+  fontsConf = makeFontsConf {
+    fontDirectories = [
+      dejavu_fonts
+      liberation_ttf
+      noto-fonts-color-emoji
+    ];
+  };
 in
 buildNpmPackage {
   pname = "canvix";
   inherit (packageJson) version;
-  inherit src nodejs;
+  inherit src;
+  nodejs = nodejs_22;
 
   # out:     standalone Next server (small closure)
   # dbsetup: source + full node_modules + generated client, for
@@ -66,10 +80,12 @@ buildNpmPackage {
     # through a computed require; Next's trace keeps only their
     # package.json files, so PNG export in /api/mcp would fail
     cp -a node_modules/@img/sharp-* $out/share/canvix/node_modules/@img/
-    makeWrapper ${lib.getExe nodejs} $out/bin/canvix \
+    makeWrapper ${lib.getExe nodejs_22} $out/bin/canvix \
       --add-flags $out/share/canvix/server.js \
       --set NODE_ENV production \
-      --set npm_package_version ${packageJson.version}
+      --set npm_package_version ${packageJson.version} \
+      --set-default FONTCONFIG_FILE ${fontsConf} \
+      --set-default NEXT_TELEMETRY_DISABLED 1
 
     # .package-lock.json records file:/nix/store/…tgz paths — would drag
     # every npm tarball into the closure
@@ -82,9 +98,10 @@ buildNpmPackage {
       --add-flags $dbsetup/share/canvix/scripts/db-setup.sh \
       --prefix PATH : ${
         lib.makeBinPath [
-          nodejs
+          nodejs_22
           coreutils
           gnugrep
+          bash # npx runs package bins through sh
         ]
       } \
       --set CANVIX_SKIP_GENERATE 1 \

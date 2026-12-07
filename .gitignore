@@ -33,6 +33,8 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example
+!.env.docker.example
+!.env.docker.prebuilt.example
 
 # vercel
 .vercel
@@ -59,7 +61,7 @@ local-*
 *.log
 dev.log
 dev.out.log
-test
+/test
 prompt
 
 server.log
@@ -85,10 +87,25 @@ tools/
 .env.local
 mini-services/
 
+# standalone Windows package build outputs
+/packaging/windows/standalone/downloads/
+/packaging/windows/standalone/payload/
+/packaging/windows/standalone/staging/
+/builds/
+CanvixSetup.msi
+CanvixSetup.exe
+CanvixSetup.wixpdb
+
 # test artifacts
 /test-results/
 /playwright-report/
+core
+
+# design-agent acceptance/benchmark artifacts (kept in download/, not the repo)
+/scripts/designspec-agent/
+/scripts/designspec-browser-bundle.js
 
 # nix build output symlinks
 result
 result-*
+.cache/ms-playwright-nix/

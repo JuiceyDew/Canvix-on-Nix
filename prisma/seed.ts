@@ -1,41 +1,22 @@
 // Seed the Canvix database with built-in templates.
 // Run: npm run db:seed   (or as part of: npm run db:setup)
-import { Prisma } from '../src/generated/prisma/client'
+//
+// v0.18: the upsert loop lives in src/lib/templates/sync.ts (shared
+// with the boot-time top-up) — this script is the operator-facing
+// wrapper. force: true means "refresh content even when the count
+// already matches", which is what an explicit seed run means.
 import { TEMPLATES } from '../src/lib/templates'
 import { createScriptClient } from '../src/lib/db-script'
+// relative import — plain tsx must run without the '@/' alias resolved
+import { syncTemplateLibrary } from '../src/lib/templates/sync'
 
 const db = createScriptClient()
 
-// Typed template list cast for the Postgres jsonb column.
-const pagesOf = (t: (typeof TEMPLATES)[number]) =>
-  t.pages as unknown as Prisma.InputJsonValue
-
 async function main() {
   console.log(`Seeding ${TEMPLATES.length} templates…`)
-  for (const t of TEMPLATES) {
-    await db.template.upsert({
-      where: { slug: t.slug },
-      update: {
-        name: t.name,
-        category: t.category,
-        width: t.width,
-        height: t.height,
-        accent: t.accent,
-        pages: pagesOf(t),
-      },
-      create: {
-        slug: t.slug,
-        name: t.name,
-        category: t.category,
-        width: t.width,
-        height: t.height,
-        accent: t.accent,
-        pages: pagesOf(t),
-      },
-    })
-    console.log(`  ✓ ${t.slug}`)
-  }
-  console.log('Done.')
+  const before = await db.template.count()
+  const res = await syncTemplateLibrary(db, { force: true })
+  console.log(`Done. ${res.synced} templates upserted (library had ${before}, now ${res.total}).`)
 }
 
 main()

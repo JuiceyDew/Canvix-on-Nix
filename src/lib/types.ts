@@ -8,6 +8,7 @@ export type ElementType =
   | 'ellipse'
   | 'triangle'
   | 'star'
+  | 'polygon'
   | 'line'
   | 'path'
   | 'stroke'
@@ -20,6 +21,7 @@ export type ElementType =
   | 'audio'
   | 'video'
   | 'plugin'
+  | 'chart'
 
 export type TextAlign = 'left' | 'center' | 'right' | 'justify'
 
@@ -39,6 +41,11 @@ export interface ElementAnimation {
   easing: AnimationEasing
   /** pan/rise travel direction */
   direction?: AnimationDirection
+  /** Sound wave: offline pack sound played when the animation
+   *  triggers (at its delay) in preview/present. Additive —
+   *  pre-sound documents are unaffected. Validated against the
+   *  pack catalogue; unknown ids are dropped on sanitize. */
+  sfxId?: string
 }
 
 export type TransitionKind = 'none' | 'fade' | 'slide' | 'morph'
@@ -48,6 +55,9 @@ export interface PageTransition {
   /** 0.1–2.5 s */
   duration: number
   direction?: AnimationDirection
+  /** Sound wave: offline pack sound played when this page
+   *  appears after another (preview/present). Additive. */
+  sfxId?: string
 }
 
 /** canva speed presets (seconds) */
@@ -120,6 +130,23 @@ export interface BaseElement {
   }
 }
 
+/**
+ * v0.15 (R1) rich text — one styled run laid over `TextElement.text`.
+ * Concatenated span text must equal `el.text` (UTF-16 units; the
+ * textarea's selection offsets). Every key is optional: absent means
+ * INHERIT the element's flat field. See src/lib/rich-text.ts.
+ */
+export interface TextSpan {
+  text: string
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  strike?: boolean
+  color?: string
+  /** http(s) only — sanitizeLink() gates every write */
+  link?: string
+}
+
 export interface TextElement extends BaseElement {
   type: 'text'
   text: string
@@ -138,14 +165,29 @@ export interface TextElement extends BaseElement {
   letterSpacing: number
   /** v0.6 canva curved text — arc angle in degrees (−180..180, 0 = straight) */
   curve?: number
+  /** v0.15 (R1) rich text — optional style runs over `text`; null/absent = flat.
+   *  Malformed arrays normalize to null (fail-safe, never corrupts `text`). */
+  spans?: TextSpan[] | null
   /** text background block colour (canva "Background" effect) */
   effectBackground?: string
   /** canva-style effect preset */
   effect?: TextEffect
+  /** v0.18 (Wave 3) auto-fit — shrink the font (never grow) so the
+   *  text fits the element box. Derived at render time; the authored
+   *  `fontSize` is preserved. See lib/text-fit.ts. */
+  autoFit?: boolean
+  /** v0.18 (Wave 3) list style — every non-empty paragraph becomes a
+   *  list item with a hanging indent. See lib/list-text.ts. */
+  listStyle?: 'none' | 'bullet' | 'number'
+  /** v0.18 (Wave 3) base direction for bidi scripts (Arabic, Hebrew…).
+   *  'rtl' mirrors the list marker side and the default alignment;
+   *  within-line reordering is applied by the platform text stack
+   *  (canvas fillText runs the Unicode bidi algorithm). */
+  direction?: 'ltr' | 'rtl'
 }
 
 export interface ShapeElement extends BaseElement {
-  type: 'rect' | 'ellipse' | 'triangle' | 'star' | 'path'
+  type: 'rect' | 'ellipse' | 'triangle' | 'star' | 'polygon' | 'path'
   fill: string
   /** gradient fill — when set, renders instead of the solid fill */
   fillGradient?: GradientFill | null
@@ -153,6 +195,12 @@ export interface ShapeElement extends BaseElement {
   strokeWidth: number
   cornerRadius: number // rect only
   pathData?: string // path only — authored in a 100×100 box
+  /** v0.18 (Wave 3) polygon — 3..12 sides (lib/shapes.ts) */
+  sides?: number
+  /** v0.18 (Wave 3) star — 3..16 points (was hardcoded 5 pre-v0.18) */
+  numPoints?: number
+  /** v0.18 (Wave 3) star — inner/outer radius ratio 0.15..0.85 (default 0.55) */
+  innerRatio?: number
 }
 
 export interface LineElement extends BaseElement {
@@ -183,12 +231,54 @@ export interface ImageElement extends BaseElement {
   filter?: string
   /** preset strength 0..100 (default 100) */
   filterIntensity?: number
+  /** v0.18 (Wave 3): shape mask — the image clips to the polygon
+   *  (lib/shapes.ts maskPolygon). 'none'/undefined = untouched.
+   *  Rides autosave/versions/collab like any element field; older
+   *  replicas ignore the unknown field (fail-safe). */
+  maskShape?: string
+  /** parametric mask: polygon sides (3..12) / star points (3..16) */
+  maskSides?: number
+  /** parametric star mask: inner/outer ratio 0.15..0.85 */
+  maskInnerRatio?: number
+  /** v0.16.4 (A4): durable stock-photo attribution (the R6 video
+   *  pattern) — set by the Photos panel's stock connectors, absent on
+   *  uploads and bundled photos. Rides autosave/versions/collab; shown
+   *  on selection, never burned into exports (neither provider license
+   *  demands on-content credit). */
+  credit?: { provider: string; author: string; license: string; url: string }
+  /** v0.19 (Wave 4): the provider-side handle for AI-generated images —
+   *  the generation/edit response's image_ent_id. VibesAI-class edit
+   *  providers only edit images THEY generated (matched by exact bytes
+   *  or this id — re-encoding the src breaks the byte match, so the id
+   *  is the durable link). Stored on the element, forwarded as
+   *  sourceEntId by the AI edit calls, refreshed on every successful
+   *  edit. Absent on uploads, stock photos and bundled assets. */
+  aiEntId?: string
+  /** v0.19 (Wave 4): accessibility alt text — AI-generatable, always
+   *  user-editable. Rides autosave/versions/collab like any element
+   *  field; consumed by screen-reader landmarks and shown in the
+   *  properties bar. Never burned into visual exports. */
+  alt?: string
 }
 
 export interface StickerElement extends BaseElement {
   type: 'sticker'
-  char: string // emoji glyph
+  char: string // emoji glyph (text stickers) or the pack sticker's name (vector stickers)
   fontSize: number
+  /** v0.22: the authored SVG markup of a library sticker (vector
+   *  path). Empty for emoji text stickers — those render as text
+   *  runs (PPTX-native) exactly as before. When present, every
+   *  renderer draws the SVG: canvas + video via the preloaded
+   *  data-URL bitmap, SVG export nests it inline, PPTX/PDF embed
+   *  the raster. The markup is authored in-repo (src/lib/stickers)
+   *  — never user input. */
+  svg?: string
+  /** the library id (e.g. 'hearts-red') — provenance for future
+   *  pack tooling (swap pack, recolour). Absent on emoji stickers. */
+  stickerId?: string
+  /** accessibility alt text (Wave 4 parity with images) — seeded
+   *  with the library name on insert, user-editable after. */
+  alt?: string
 }
 
 /** A group nests child elements at their original page coordinates.
@@ -276,6 +366,54 @@ export interface EmbedElement extends BaseElement {
   tint: string
 }
 
+// ── v0.14 D7: data-bound charts ───────────────────────────────
+
+export const CHART_KINDS = ['bar', 'line', 'donut', 'scatter'] as const
+export type ChartKind = (typeof CHART_KINDS)[number]
+
+export const CHART_KIND_LABELS: Record<ChartKind, string> = {
+  bar: 'Bar chart',
+  line: 'Line chart',
+  donut: 'Donut chart',
+  scatter: 'Scatter chart',
+}
+
+/** One data series. `values` holds one number per `labels` entry
+ *  (bar/line/donut); scatter stores flat [x0,y0,x1,y1,…] pairs instead
+ *  (labels stays empty). Both shapes are capped + whitelisted on every
+ *  untrusted boundary (paste, MCP) — see lib/chart-geometry.ts. */
+export interface ChartSeries {
+  name: string
+  color: string
+  values: number[]
+}
+
+/** v0.14 (D7): native data-bound chart element — the geometry lives in
+ *  lib/chart-geometry.ts (one pure module; the editor, the video
+ *  exporter and the SVG exporter all map the same primitives). */
+export interface ChartElement extends BaseElement {
+  type: 'chart'
+  kind: ChartKind
+  /** category labels (bar/line/donut); scatter keeps this empty */
+  labels: string[]
+  series: ChartSeries[]
+  /** bar layout: series side-by-side or stacked */
+  barMode: 'group' | 'stack'
+  /** donut inner-radius ratio 0–0.85 */
+  hole: number
+  /** line: Catmull-Rom smoothed segments */
+  smooth: boolean
+  showGrid: boolean
+  /** numeric value labels on bars / dots / slices */
+  showValues: boolean
+  showLegend: boolean
+  /** panel background ('transparent' allowed) */
+  fill: string
+  textColor: string
+  fontFamily: string
+  fontSize: number
+}
+
 // ── v0.11: audio/video elements + Beat Sync ──────────────────
 
 /** Hard caps keeping collab ops + saved documents small: the waveform and
@@ -307,13 +445,18 @@ export interface AudioElement extends BaseElement {
   bpm?: number
   /** beat grid in seconds (aligned to the strongest onset) */
   beats?: number[]
+  /** Sound wave: durable attribution for stock/recorded audio —
+   *  {provider, author, license, url} (the A4 photo pattern; shown in
+   *  the properties bar, never burned into exports). */
+  credit?: { provider: string; author: string; license: string; url: string }
 }
 
 /** Native video element — the editor renders the poster frame (captured at
  * upload, stored as a dataURL so it replicates through the document);
- * playback runs in presentation/preview. Honest scope for v0.11: video
- * exports render the poster + beat pulses; the video itself is not
- * re-rendered into exports (documented in research/MEDIA-AND-BEAT-SYNC.md). */
+ * playback runs in presentation/preview AND in video exports (v0.15 R3:
+ * autoplay videos render their moving content frame-accurately through
+ * windowedSourceTime in src/lib/video-export.ts; non-autoplay videos and
+ * load failures keep the poster render — the presentation semantic). */
 export interface VideoElement extends BaseElement {
   type: 'video'
   src: string
@@ -330,6 +473,14 @@ export interface VideoElement extends BaseElement {
   /** playback window (seconds into the source) */
   trimStart: number
   trimEnd: number
+  /** v0.15 (R6): stock-video attribution — sanitized at ingest by
+   *  src/lib/stock-video.ts and stored DURABLY so it rides autosave,
+   *  versions, collab replication and offline merge like any element
+   *  field. Surfaced in the insert toast and the properties bar;
+   *  deliberately NOT rendered on canvas or burned into exports (a
+   *  forced overlay would corrupt the design; neither provider
+   *  license demands on-content credit). Absent on user uploads. */
+  credit?: { provider: string; author: string; license: string; url: string }
 }
 
 // ── v0.13 (P4): the plugin element — research/PLUGIN-SYSTEM.md §4.5 ──
@@ -394,6 +545,7 @@ export type AnyElement =
   | AudioElement
   | VideoElement
   | PluginElement
+  | ChartElement
 
 export type Background =
   | { type: 'solid'; color: string }
@@ -411,6 +563,14 @@ export interface PageData {
    * ride the saved document so deletes merge deterministically against
    * concurrent edits (delete wins only while it is the newer write). */
   tombstones?: Record<string, string>
+  /** v0.18 (Wave 3): per-page size override. Absent/zero = use the
+   *  design-level width/height (the only mode pre-v0.18 documents
+   *  have). Every consumer goes through pageSize() — see editor-utils. */
+  width?: number
+  height?: number
+  /** v0.18 (Wave 3): speaker notes — plain text shown in presenter
+   *  view; never rendered on the canvas or in exports. */
+  notes?: string
 }
 
 /** user-placed ruler guide (position in page px; scoped to a page) */
@@ -431,6 +591,11 @@ export interface DesignVersion {
   width: number
   height: number
   pages: PageData[]
+  /** v0.24 (D5): true when saved automatically before a destructive op
+   *  (template apply / Magic Resize / Translate / Magic Layers / page
+   *  delete). Auto snapshots prune first when the 30-slot list fills —
+   *  a manual snapshot is never dropped to make room for one. */
+  auto?: boolean
 }
 
 export interface DesignSnapshot {
@@ -448,8 +613,27 @@ export interface DesignRecord extends DesignSnapshot {
   createdAt: string
   updatedAt: string
   /** v0.9: true when the design belongs to another account — the editor
-   * switches to view-only (no saves; mutating APIs answer 403). */
+   *  switches to view-only (no saves; mutating APIs answer 403). */
   readOnly?: boolean
+  /** v0.32 (Unified Canvix AI): the stored provenance payload — what an
+   *  applied autonomous generation was verified against, plus the
+   *  server-side verification state (re-checked on every design save).
+   *  Present when GET /api/designs/[id] found a provenance row; the
+   *  editor keeps the brief in the store and the chat agent merges it
+   *  into every refinement run on this design (continuation).
+   *  v0.32.1: `prompt` ships ONLY in editor/owner responses — it is
+   *  private to the caller who can edit (viewers get the shareable
+   *  contract without the original prompt). Type-only import: no
+   *  runtime dependency on the agent module. */
+  aiProvenance?: {
+    prompt?: string
+    brief: import('./agent/brief').DesignBrief
+    outcome?: string
+    /** server-side verdict against the SAVED pages */
+    verified?: boolean
+    verifiedAt?: string
+    updatedAt?: string
+  } | null
 }
 
 export interface TemplateRecord extends DesignSnapshot {
@@ -458,6 +642,8 @@ export interface TemplateRecord extends DesignSnapshot {
   name: string
   category: string
   accent: string
+  /** v0.17 (Wave 2): smart-template fields (absent on plain templates) */
+  fields?: { key: string; label: string; example: string }[]
 }
 
 export const TEMPLATE_CATEGORIES = [
@@ -531,7 +717,7 @@ export function createTextElement(init: BaseInit & Partial<TextElement> = {}): T
 }
 
 export function createShapeElement(
-  type: 'rect' | 'ellipse' | 'triangle' | 'star' | 'path',
+  type: 'rect' | 'ellipse' | 'triangle' | 'star' | 'polygon' | 'path',
   init: BaseInit & Partial<ShapeElement> = {}
 ): ShapeElement {
   return {
@@ -542,8 +728,20 @@ export function createShapeElement(
     strokeWidth: 0,
     cornerRadius: type === 'rect' ? 24 : 0,
     pathData: init.pathData,
+    ...(type === 'polygon' ? { sides: clampSides(init.sides ?? 6) } : {}),
+    ...(type === 'star' ? { numPoints: clampStarPoints(init.numPoints ?? 5), innerRatio: init.innerRatio ?? 0.55 } : {}),
     ...init,
   }
+}
+
+/** v0.18 (Wave 3) — 3..12 (the Elements panel picker range). */
+function clampSides(n: number): number {
+  return Math.min(12, Math.max(3, Math.round(n)))
+}
+
+/** v0.18 (Wave 3) — 3..16. */
+function clampStarPoints(n: number): number {
+  return Math.min(16, Math.max(3, Math.round(n)))
 }
 
 export function createLineElement(init: BaseInit & Partial<LineElement> = {}): LineElement {
@@ -699,6 +897,72 @@ export function detectEmbedKind(url: string): EmbedKind {
   }
 }
 
+/** v0.14 (D7): chart factory — seeds real-looking sample data per kind so
+ *  the canvas never shows an empty shell; every field stays editable. */
+export function createChartElement(
+  kind: ChartKind,
+  init: BaseInit & Partial<ChartElement> = {}
+): ChartElement {
+  const effectiveKind = init.kind ?? kind
+  const sample = sampleChartData(effectiveKind)
+  return {
+    ...baseElement('chart', { width: 560, height: 360, ...init }),
+    type: 'chart',
+    labels: sample.labels,
+    series: sample.series,
+    barMode: 'group',
+    hole: 0.62,
+    smooth: true,
+    showGrid: true,
+    showValues: false,
+    showLegend: true,
+    fill: '#FFFFFF',
+    textColor: '#3A3F4B',
+    fontFamily: 'Inter',
+    fontSize: 13,
+    ...init,
+    kind: effectiveKind,
+  }
+}
+
+/** Default per-kind sample data (also the MCP add_chart fallback). */
+export function sampleChartData(kind: ChartKind): { labels: string[]; series: ChartSeries[] } {
+  switch (kind) {
+    case 'bar':
+      return {
+        labels: ['Q1', 'Q2', 'Q3', 'Q4'],
+        series: [
+          { name: 'Revenue', color: '#7630D7', values: [128, 155, 141, 190] },
+          { name: 'Costs', color: '#02C0CC', values: [86, 92, 90, 104] },
+        ],
+      }
+    case 'line':
+      return {
+        labels: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun'],
+        series: [
+          { name: 'Visitors', color: '#7630D7', values: [420, 510, 480, 610, 580, 690] },
+          { name: 'Signups', color: '#FF5C8A', values: [120, 150, 140, 180, 175, 210] },
+        ],
+      }
+    case 'donut':
+      return {
+        labels: ['Design', 'Code', 'Review', 'Test', 'Ship'],
+        series: [{ name: 'Hours', color: '#7630D7', values: [32, 41, 18, 22, 12] }],
+      }
+    case 'scatter':
+      return {
+        labels: [],
+        series: [
+          {
+            name: 'Cohort',
+            color: '#02C0CC',
+            values: [12, 34, 18, 52, 24, 47, 31, 66, 38, 58, 45, 74, 52, 81, 58, 77],
+          },
+        ],
+      }
+  }
+}
+
 /** v0.11: audio factory — media-store src + the analysis baked in at upload. */
 export function createAudioElement(
   src: string,
@@ -848,4 +1112,7 @@ export function isFrame(el: AnyElement): el is FrameElement {
 }
 export function isEmbed(el: AnyElement): el is EmbedElement {
   return el.type === 'embed'
+}
+export function isChart(el: AnyElement): el is ChartElement {
+  return el.type === 'chart'
 }

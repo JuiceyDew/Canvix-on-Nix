@@ -27,6 +27,12 @@
             ./docs
             ./research
             ./.github
+            ./packaging
+            ./Dockerfile
+            ./docker-compose.yml
+            ./docker-compose.prebuilt.yml
+            ./docker-entrypoint.sh
+            (lib.fileset.fileFilter (f: f.hasExt "md") ./.)
           ]
         );
       };
@@ -74,17 +80,55 @@
             canvix-all-in-one = p.all-in-one;
           };
         }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-module = pkgs.testers.runNixOSTest (import ./nix/module-test.nix self);
+        }
       );
+
+      nixosModules.default = import ./nix/module.nix self;
+      nixosModules.canvix = self.nixosModules.default;
+
+      overlays.default = final: _prev: {
+        canvix = self.packages.${final.stdenv.hostPlatform.system}.canvix;
+      };
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [
-            nodejs
-            bun # `npm start` runs the standalone server with bun
-            prisma-engines_6 # setup hook exports PRISMA_*_ENGINE_* (matches prisma 6.19.3)
-            postgresql_17 # matches CI's postgres:17
-          ];
-          env.PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING = "1";
+          packages =
+            with pkgs;
+            [
+              nodejs_22 # matches .node-version and the Docker image
+              bun # `npm start` runs the standalone server with bun
+              prisma-engines_6 # setup hook exports PRISMA_*_ENGINE_* (matches prisma 6.19.3)
+              postgresql_17 # matches CI's postgres:17
+              jq
+            ]
+            ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.playwright-driver.browsers;
+          env = {
+            PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING = "1";
+            NEXT_TELEMETRY_DISABLED = "1";
+          }
+          // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+            PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "1";
+          };
+          # Playwright looks browsers up by revision directory; link the
+          # nixpkgs browsers under the revisions the npm-installed
+          # playwright-core expects (run `npm ci` first).
+          shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export PLAYWRIGHT_BROWSERS_PATH="$PWD/.cache/ms-playwright-nix"
+            if [ -f node_modules/playwright-core/browsers.json ]; then
+              rm -rf "$PLAYWRIGHT_BROWSERS_PATH" && mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
+              for d in ${pkgs.playwright-driver.browsers}/*; do
+                name=$(basename "$d"); name=''${name%-*}
+                rev=$(jq -r --arg n "''${name//_/-}" \
+                  '.browsers[] | select(.name == $n) | .revision' node_modules/playwright-core/browsers.json)
+                [ -n "$rev" ] && ln -s "$d" "$PLAYWRIGHT_BROWSERS_PATH/$name-$rev"
+              done
+            fi
+          '';
         };
       });
     };

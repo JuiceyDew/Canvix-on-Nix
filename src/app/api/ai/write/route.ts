@@ -31,8 +31,9 @@ async function __canvix_post(req: NextRequest) {
     return NextResponse.json({ error: 'A prompt is required.' }, { status: 400 })
   }
 
-  return withProvider('write', req, { limit: 20, windowSec: 60 }, async (zai) => {
-    const completion = await zai.chat.completions.create({
+  return withProvider('write', req, { limit: 20, windowSec: 60 }, async (ctx) => {
+    const completion = await ctx.zai.chat.completions.create({
+      model: ctx.model,
       messages: [
         {
           role: 'assistant',

@@ -14,6 +14,7 @@ import {
   type PageData,
 } from '@/lib/types'
 import type { TemplateDef } from '@/lib/templates'
+import type { DesignBrief } from '@/lib/agent/brief'
 import { magicRelayoutPages } from '@/lib/magic'
 import {
   clearPageAnimations,
@@ -22,6 +23,7 @@ import {
 import type { ElementAnimation, PageTransition } from '@/lib/types'
 import type { CollabOp, DesignEventRow } from '@/lib/collab/protocol'
 import type { Collaborator, CollabStatus } from '@/lib/collab/protocol'
+import { distributeEvenly } from '@/lib/distribute'
 
 export type PanelId =
   | 'templates'
@@ -30,6 +32,8 @@ export type PanelId =
   | 'brand'
   | 'uploads'
   | 'photos'
+  | 'videos'
+  | 'audio'
   | 'tools'
   | 'projects'
   | 'apps'
@@ -99,6 +103,13 @@ interface EditorState {
   saving: boolean
   /** increments on every content mutation — used by autosave */
   version: number
+  /** v0.31.2 (issue #122): the editor `version` whose snapshot the last
+   *  successful save acknowledged. markSaved() compares it against the
+   *  live `version` — edits made while that save was in flight keep the
+   *  document dirty so a follow-up save actually happens (the old
+   *  unconditional dirty:false lost them). Also a debounce-effect dep:
+   *  its change re-arms the follow-up timer. */
+  savedVersion: number
 
   // canva-2026 chrome
   /** read-only toggle (top bar) — viewing wins over any tool. v0.11.6:
@@ -107,6 +118,14 @@ interface EditorState {
    *  disagreeing controls (QA finding F3). */
   editingMode: 'editing' | 'viewing'
   previewOpen: boolean
+  /** v0.18 (Wave 3): presenter view — fullscreen present + speaker notes */
+  presentOpen: boolean
+  /** v0.18 (Wave 3): grid overlay (editor preference — never document data) */
+  showGrid: boolean
+  /** v0.18 (Wave 3): grid cell size in page px (8..160) */
+  gridSize: number
+  /** v0.18 (Wave 3): snap element drags to the grid */
+  snapToGrid: boolean
   /** freehand draw tool — activating one also leaves viewing mode (F3) */
   tool: 'select' | 'draw'
   drawColor: string
@@ -125,6 +144,9 @@ interface EditorState {
   // v0.3.1: version history (server-backed on Postgres since v0.4; localStorage fallback)
   versions: DesignVersion[]
   saveVersion: (label?: string) => void
+  /** v0.24 (D5): snapshot automatically before a destructive op — the
+   *  caller names the operation so the label says what it protects. */
+  autoVersion: (reason: string) => void
   restoreVersion: (id: string) => void
   deleteVersion: (id: string) => void
 
@@ -136,6 +158,20 @@ interface EditorState {
   // v0.9: read-only mode — the open design belongs to another account;
   // autosave is disabled and the editor shows a view-only banner
   readOnly: boolean
+
+  // v0.32 (Unified Canvix AI): the design's stored brief contract (AI
+  // provenance) — hydrates from the design GET, set at DesignAgent
+  // Apply. Carried by the chat agent's design context so refinement
+  // runs on this design stay gated on the verified requirements.
+  aiBrief: DesignBrief | null
+  setAIBrief: (brief: DesignBrief | null) => void
+  /** v0.32.1: the contract waiting to be persisted. Set at Apply;
+   *  the design save carries it to the server (PUT /api/designs/[id]
+   *  body.aiProvenance), where it is normalized in 'reject' mode and
+   *  verified against the saved pages; cleared once the save answers
+   *  (stored or rejected — a rejection is surfaced, never silent). */
+  aiPendingProvenance: { prompt: string; outcome: string; brief: DesignBrief } | null
+  setAIPendingProvenance: (pending: { prompt: string; outcome: string; brief: DesignBrief } | null) => void
 
   // lifecycle
   loadDesign: (d: DesignRecord) => void
@@ -169,12 +205,16 @@ interface EditorState {
   groupSelection: () => void
   ungroupSelection: () => void
   alignElements: (ids: string[], mode: 'left' | 'cx' | 'right' | 'top' | 'cy' | 'bottom') => void
+  distributeElements: (ids: string[], axis: 'x' | 'y') => void
   flipSelection: (axis: 'h' | 'v') => void
 
   // page ops
   addPage: () => void
   deletePage: (index: number) => void
   duplicatePage: (index: number) => void
+  /** v0.19 (Wave 4): append fully-prepared pages (agentic plan apply).
+   *  Coarse pages:replace sync — same event undo rides. */
+  appendPages: (newPages: PageData[]) => void
   setCurrentPage: (index: number) => void
   setPageBackground: (bg: Background) => void
   applyTemplate: (t: TemplateDef) => void
@@ -192,6 +232,14 @@ interface EditorState {
   // canva-2026 chrome
   setEditingMode: (m: 'editing' | 'viewing') => void
   setPreviewOpen: (open: boolean) => void
+  setPresentOpen: (open: boolean) => void
+  setShowGrid: (on: boolean) => void
+  setGridSize: (n: number) => void
+  setSnapToGrid: (on: boolean) => void
+  /** v0.18 (Wave 3): resize ONE page (per-page size override) */
+  resizePage: (pageId: string, width: number, height: number) => void
+  /** v0.18 (Wave 3): speaker notes for one page */
+  setPageNotes: (pageId: string, notes: string) => void
   setTool: (t: 'select' | 'draw') => void
   setDrawColor: (c: string) => void
   setDrawSize: (n: number) => void
@@ -241,7 +289,10 @@ interface EditorState {
   // panels & save
   setPanel: (p: PanelId) => void
   markSaving: () => void
-  markSaved: () => void
+  /** v0.31.2 (issue #122): acknowledges the editor version whose snapshot
+   *  a successful save persisted — edits with a higher version (made while
+   *  that save was in flight) keep the document dirty */
+  markSaved: (version: number) => void
 }
 
 const clone = <T,>(v: T): T => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)))
@@ -283,13 +334,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   savedAt: null,
   saving: false,
   version: 0,
+  savedVersion: 0,
 
   editingMode: 'editing',
   previewOpen: false,
+  presentOpen: false,
+  showGrid: false,
+  gridSize: 40,
+  snapToGrid: false,
   tool: 'select',
   drawColor: '#FFFFFF',
   drawSize: 6,
   brand: DEFAULT_BRAND,
+
+  // v0.32 (Unified Canvix AI): the design's stored brief contract
+  // (AI provenance). Hydrated from the design GET when the editor
+  // opens; set when a DesignAgent run is applied. The chat agent's
+  // requests carry it so refinement runs stay gated on it.
+  aiBrief: null,
+  aiPendingProvenance: null,
 
   // v0.5: collaboration runtime
   collaborators: [],
@@ -321,12 +384,23 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       dirty: false,
       savedAt: Date.now(),
       saving: false,
+      // v0.31.2 (issue #122): the freshly loaded document IS the server
+      // state — acknowledge the current version so markSaved arithmetic
+      // starts from a truthful baseline
+      savedVersion: get().version,
       previewOpen: false,
       tool: 'select',
       cropTargetId: null,
       readOnly: d.readOnly === true,
       baseUpdatedAt: d.updatedAt ?? null,
       offlineRestored: false,
+      // v0.32: the stored brief contract rides the load — null for
+      // designs without AI provenance (behaviour unchanged).
+      // v0.32.1: hydrate from the PAYLOAD's brief (the GET returns
+      // {prompt?, brief, verified…} — the old code stored the whole
+      // payload as the brief, silently breaking reload continuation)
+      aiBrief: d.aiProvenance?.brief ?? null,
+      aiPendingProvenance: null,
     })
     // v0.10: seed the collab replay cursor from the server's current seq —
     // our freshly loaded document already contains every persisted edit,
@@ -405,6 +479,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set({ designName: name, dirty: true })
     emit({ kind: 'design:rename', name: name.slice(0, 80) })
   },
+
+  // v0.32: set/clear the design's stored brief contract. DesignAgent
+  // Apply sets it right after appending the pages (and persists it
+  // via /ai-provenance); loadDesign hydrates it from the design GET
+  // on open.
+  setAIBrief: (brief) => set({ aiBrief: brief }),
+
+  // v0.32.1: queue the contract for the next design save (Apply) /
+  // clear it once the save answered (stored or rejected)
+  setAIPendingProvenance: (pending) => set({ aiPendingProvenance: pending }),
 
   pushHistory: () => {
     // v0.7: snapshots share structure — pages are never mutated in place,
@@ -700,6 +784,38 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     emit({ kind: 'page:replace', pageId: next[currentPage].id, page: next[currentPage] })
   },
 
+  // v0.14 (D3): even distribution — Canva/Figma "spacing". Equal gaps
+  // between element edges, extremes stay fixed; ONE history entry and
+  // one collab page:replace (the assistant path used to do N separate
+  // updateElements calls = N undo steps — this is the house pattern).
+  distributeElements: (ids, axis) => {
+    if (ids.length < 3) return
+    get().pushHistory()
+    const { pages, currentPage, version } = get()
+    const h = nowHlc()
+    const next = pages.map((p, i) =>
+      i !== currentPage
+        ? p
+        : {
+            ...p,
+            elements: (() => {
+              const targets = p.elements.filter((el) => ids.includes(el.id))
+              if (targets.length < 3) return p.elements
+              const positions = distributeEvenly(targets, axis)
+              const byId = new Map(targets.map((el, idx) => [el.id, positions[idx]]))
+              return p.elements.map((el) => {
+                const pos = byId.get(el.id)
+                // v0.10: only the DISTRIBUTED elements get a fresh stamp —
+                // untouched elements keep theirs so concurrent remote edits win
+                return pos ? ({ ...el, ...pos, _m: h } as AnyElement) : el
+              })
+            })(),
+          }
+    )
+    set({ pages: next, dirty: true, version: version + 1 })
+    emit({ kind: 'page:replace', pageId: next[currentPage].id, page: next[currentPage] })
+  },
+
   flipSelection: (axis) => {
     const { selectedIds, pages, currentPage, version } = get()
     if (!selectedIds.length) return
@@ -730,9 +846,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     emit({ kind: 'page:add', page })
   },
 
+  appendPages: (newPages) => {
+    if (!Array.isArray(newPages) || !newPages.length) return
+    get().pushHistory()
+    const { pages } = get()
+    const stamped = stampPages(newPages, nowHlc())
+    const next = [...pages, ...stamped]
+    set({ pages: next, currentPage: pages.length, selectedIds: [] })
+    emit({ kind: 'pages:replace', pages: next, width: get().width, height: get().height })
+  },
+
   deletePage: (index) => {
     const { pages } = get()
     if (pages.length <= 1) return
+    get().autoVersion('page delete')
     get().pushHistory()
     const removedId = pages[index].id
     const next = [...pages]
@@ -765,6 +892,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   applyTemplate: (t) => {
+    get().autoVersion('template apply')
     get().pushHistory()
     const pages = clone(t.pages.map((p) => ({ ...p, id: uid('page') })))
     set({
@@ -794,6 +922,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setEditingMode: (m) => set({ editingMode: m }),
   setPreviewOpen: (open) => set({ previewOpen: open }),
+  setPresentOpen: (open) => set({ presentOpen: open }),
+  setShowGrid: (on) => set({ showGrid: on }),
+  setGridSize: (n) => set({ gridSize: Math.min(160, Math.max(8, Math.round(n))) }),
+  setSnapToGrid: (on) => set({ snapToGrid: on }),
+
+  // v0.18 (Wave 3): per-page size — history-stamped like every other page op.
+  // Values are clamped by pageSize() on read; here we just round + store.
+  resizePage: (pageId, width, height) => {
+    get().pushHistory()
+    const { pages, version } = get()
+    const h = nowHlc()
+    const next = pages.map((p) => (p.id !== pageId ? p : { ...p, width: Math.round(width), height: Math.round(height), _pm: h }))
+    set({ pages: next, dirty: true, version: version + 1 })
+    const replaced = next.find((p) => p.id === pageId)
+    if (replaced) emit({ kind: 'page:replace', pageId, page: replaced })
+  },
+
+  // v0.18 (Wave 3): speaker notes — debounced by the caller (typing);
+  // history only once per editing session (the notes panel commits on blur).
+  setPageNotes: (pageId, notes) => {
+    const { pages, version } = get()
+    const h = nowHlc()
+    const next = pages.map((p) => (p.id !== pageId ? p : { ...p, notes, _pm: h }))
+    set({ pages: next, dirty: true, version: version + 1 })
+    const replaced = next.find((p) => p.id === pageId)
+    if (replaced) emit({ kind: 'page:replace', pageId, page: replaced })
+  },
   // v0.11.6 (F3): activating a tool also leaves read-only viewing — the
   // Tools-panel toggle used to show "Draw" pressed while the canvas stayed
   // read-only, because editingMode and tool were set from separate controls
@@ -853,6 +1008,44 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       })
       .catch(() => { /* offline — local entry already stored */ })
   },
+  /** v0.24 (D5): auto-snapshot before a destructive op. Same shape as
+   *  saveVersion but: (a) the label names the incoming operation, (b)
+   *  the snapshot is flagged `auto`, and (c) when the 30-slot list is
+   *  full an OLD AUTO is evicted first — a manual snapshot is never
+   *  dropped to make room for one. No network hop: these fire on
+   *  hot paths (the op itself already saves), so the optimistic local
+   *  entry is the record; restore works from it exactly like a manual
+   *  snapshot. */
+  autoVersion: (reason) => {
+    const { designId, designName, width, height, pages, versions } = get()
+    if (!designId) return
+    // throttle: a repeated op of the same kind within 60 s refreshes
+    // nothing — one protective snapshot is enough, and a user clicking
+    // through five template previews must not evict five slots.
+    const [head] = versions
+    if (head?.auto && head.label === `Auto — before ${reason}` && Date.now() - head.at < 60_000) return
+    const v: DesignVersion = {
+      id: uid('ver'),
+      label: `Auto — before ${reason}`,
+      at: Date.now(),
+      name: designName,
+      width,
+      height,
+      pages, // immutable snapshot — reference shares structure, no deep clone
+      auto: true,
+    }
+    let next = [v, ...versions]
+    if (next.length > 30) {
+      // preferential prune: drop the OLDEST auto (scanning from the
+      // tail — the list is newest-first, and index 0 is the snapshot
+      // we just made); if there is none, fall back to the plain
+      // 30-most-recent cut (all-manual list, original behavior)
+      const victim = findIndexRight(next.slice(1), (x) => x.auto === true)
+      next = victim === -1 ? next.slice(0, 30) : next.filter((_, i) => i !== victim + 1)
+    }
+    set({ versions: next })
+    persistVersions(designId, next)
+  },
   restoreVersion: (id) => {
     const v = get().versions.find((x) => x.id === id)
     if (!v) return
@@ -884,6 +1077,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   closeCrop: () => set({ cropTargetId: null }),
 
   resizeDesign: (width, height) => {
+    get().autoVersion('Magic Resize')
     get().pushHistory()
     const { pages, width: oldW, height: oldH } = get()
     // v0.4 magic resize: smart re-layout — elements scale & keep their relative
@@ -896,6 +1090,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   // ── v0.4: magic translate ────────────────────────────
   translateTexts: (updates) => {
     if (!updates.length) return
+    get().autoVersion('Translate')
     get().pushHistory()
     const { pages, version } = get()
     const map = new Map(updates.map((u) => [u.id, u.text]))
@@ -922,6 +1117,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     emit({ kind: 'elements:add', pageId: next[currentPage].id, elements: stamped })
   },
   replaceCurrentPage: (page) => {
+    get().autoVersion('Magic Layers')
     get().pushHistory()
     const { pages, currentPage } = get()
     const next = [...pages]
@@ -1209,7 +1405,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   markSaving: () => set({ saving: true }),
-  markSaved: () => set({ saving: false, dirty: false, savedAt: Date.now() }),
+  // v0.31.2 (issue #122): a save response only acknowledges the snapshot its
+  // request carried. Clearing `dirty` unconditionally here is what lost
+  // moves made while the save was in flight — the follow-up save was both
+  // unnecessary (dirty false) and impossible (the in-flight guard had eaten
+  // the debounced attempt). Keep newer edits dirty; the debounce effect
+  // re-arms on the savedVersion change.
+  markSaved: (v) =>
+    set((s) => ({ saving: false, dirty: s.version > v, savedAt: Date.now(), savedVersion: v })),
 }))
 
 // ── selectors ────────────────────────────────────────────────
@@ -1236,6 +1439,13 @@ function loadVersions(designId: string): DesignVersion[] {
   } catch {
     return []
   }
+}
+
+/** v0.24 (D5): last index matching pred — the versions list is newest-
+ *  first, so the LAST auto is the OLDEST one, the eviction candidate. */
+function findIndexRight<T>(list: T[], pred: (x: T) => boolean): number {
+  for (let i = list.length - 1; i >= 0; i--) if (pred(list[i])) return i
+  return -1
 }
 
 function persistVersions(designId: string, versions: DesignVersion[]) {

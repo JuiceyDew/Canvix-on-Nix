@@ -9,7 +9,9 @@ import {
   createTableElement,
   createFrameElement,
   createEmbedElement,
+  createChartElement,
   type AnyElement,
+  type ChartKind,
   type FrameShape,
 } from '@/lib/types'
 import { useEditorStore } from '@/store/editor-store'
@@ -61,10 +63,57 @@ export function addShape(kind: 'rect' | 'rounded' | 'ellipse' | 'triangle' | 'st
   else addCentered(createShapeElement('star', { width: size, height: size }))
 }
 
+/** v0.18 (Wave 3): native parametric polygon — sides 3..12, editable
+ *  from the properties bar after insertion. */
+export function addPolygon(sides: number) {
+  addCentered(createShapeElement('polygon', { width: 320, height: 320, sides }))
+}
+
+/** v0.18 (Wave 3): star variant — points 3..16 + spike ratio. */
+export function addStarVariant(numPoints: number, innerRatio?: number) {
+  addCentered(createShapeElement('star', { width: 320, height: 320, numPoints, innerRatio }))
+}
+
 export function addGraphic(graphicId: string, fill?: string) {
   const def = GRAPHICS.find((g) => g.id === graphicId)
   if (!def) return
   addCentered(createShapeElement('path', { width: 300, height: 300, pathData: def.path, ...(fill ? { fill } : {}) }))
+}
+
+/**
+ * v0.17 (Wave 2): insert an offline-pack icon as a stroke path element.
+ * Icon art is authored in the 100×100 box (see lib/assets/icon-pack.ts)
+ * — lucide stroke-weight 2 at 24px scales to ≈ 8.3 in that box, and the
+ * canvas renderer normalises strokeWidth by width/100, so the icon keeps
+ * its stroke at any size. Recolourable from the properties bar.
+ */
+export function addIconPath(d: string, stroke: string) {
+  addCentered(
+    createShapeElement('path', {
+      width: 240,
+      height: 240,
+      pathData: d,
+      fill: 'transparent',
+      stroke,
+      strokeWidth: 8.3,
+    })
+  )
+}
+
+/**
+ * v0.17 (Wave 2): insert an online Iconify icon (or any small SVG) as an
+ * image element from a data URL — full colour fidelity for multi-colour
+ * icon sets, same export path as brand logos.
+ */
+export function addSvgAsImage(svg: string) {
+  const url = `data:image/svg+xml;base64,${typeof btoa === 'function' ? btoa(unescape(encodeURIComponent(svg))) : Buffer.from(svg, 'utf8').toString('base64')}`
+  addCentered(createImageElement(url, 240, 240, {}))
+}
+
+/** v0.17 (Wave 2): insert an illustration-pack SVG on the canvas. */
+export function addIllustration(svg: string) {
+  const url = `data:image/svg+xml;base64,${typeof btoa === 'function' ? btoa(unescape(encodeURIComponent(svg))) : Buffer.from(svg, 'utf8').toString('base64')}`
+  addCentered(createImageElement(url, 420, 420, {}))
 }
 
 export function addLine(variant: 'solid' | 'dashed' | 'arrow' | 'arrowBoth') {
@@ -83,6 +132,23 @@ export function addLine(variant: 'solid' | 'dashed' | 'arrow' | 'arrowBoth') {
 
 export function addSticker(char: string) {
   addCentered(createStickerElement(char, { width: 200, height: 200, fontSize: 150 }))
+}
+
+/** v0.22 sticker packs: add an authored vector sticker. The element
+ *  keeps the emoji type (every renderer/serializer/export already
+ *  handles it) with `svg` set — the vector render path. */
+export function addPackSticker(sticker: { id: string; name: string; svg: string }) {
+  const el = createStickerElement(sticker.name, {
+    width: 200,
+    height: 200,
+    fontSize: 150,
+    svg: sticker.svg,
+    stickerId: sticker.id,
+  })
+  // accessibility: seed the Wave 4 alt field with the library name
+  el.name = sticker.name
+  el.alt = sticker.name
+  addCentered(el)
 }
 
 // ── v0.6: tables, frames, embeds ───────────────────────────
@@ -153,6 +219,15 @@ export function addEmbed(url: string, title?: string) {
   if (!trimmed) return
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
   addCentered(createEmbedElement(withProto, { width: 340, height: 214, ...(title ? { title } : {}) }))
+}
+
+// ── v0.14 (D7): data-bound charts ──────────────────────────
+
+/** Add a native chart — data stays editable from the context toolbar. */
+export function addChart(kind: ChartKind) {
+  const w = kind === 'donut' ? 380 : kind === 'scatter' ? 520 : 560
+  const h = kind === 'donut' ? 380 : 360
+  addCentered(createChartElement(kind, { width: w, height: h }))
 }
 
 /** If a page point lands inside a frame element, fill that frame with the image (canva drop-to-fill). */
@@ -361,6 +436,99 @@ export async function addAudioFromFile(
   )
 }
 
+/**
+ * Sound wave: shared insert path for bytes we hold in the browser —
+ * stock previews (Freesound), pack sounds, voiceover recordings.
+ * Uploads through the chunked media store, bakes the analysis in
+ * (waveform + BPM + beats — beat sync works day one), and stores a
+ * durable credit block on the element when one applies.
+ */
+async function addAudioBlob(
+  blob: Blob,
+  name: string,
+  credit?: { provider: string; author: string; license: string; url: string },
+  onProgress?: (ratio: number) => void,
+): Promise<void> {
+  const { uploadMediaFile, mediaSrc } = await import('@/lib/media/media-client')
+  const { analyzeAudioFile } = await import('@/lib/media/decode')
+  const { createAudioElement } = await import('@/lib/types')
+  const file = new File([blob], name, { type: blob.type || 'audio/mpeg' })
+  const [handle, analysis] = await Promise.all([uploadMediaFile(file, onProgress), analyzeAudioFile(file)])
+  const store = useEditorStore.getState()
+  const w = Math.min(520, Math.max(360, store.width * 0.55))
+  const pos = placement(w, 96, store.pages[store.currentPage].elements.length)
+  store.addElement(
+    createAudioElement(mediaSrc(handle.id), name.replace(/\.[^.]+$/, '').slice(0, 60), analysis.duration, {
+      ...pos,
+      width: Math.round(w),
+      height: 96,
+      peaks: analysis.peaks,
+      bpm: analysis.bpm,
+      beats: analysis.beats,
+      ...(credit ? { credit } : {}),
+    })
+  )
+}
+
+/**
+ * Sound wave: insert a Freesound search result. Downloads the CC0
+ * preview MP3 in the browser (the CDN answers CORS-open on GET),
+ * then rides the shared audio insert — quota, dedupe, caps and the
+ * full analysis all apply as-is.
+ */
+export async function addStockSound(
+  sound: {
+    id: string
+    name: string
+    preview: string
+    credit: { provider: string; author: string; license: string; url: string }
+  },
+  onProgress?: (ratio: number) => void,
+): Promise<void> {
+  const blob = await fetch(sound.preview).then((r) => {
+    if (!r.ok) throw new Error(`Download failed (${r.status}).`)
+    return r.blob()
+  })
+  await addAudioBlob(blob, `${sound.id}.mp3`, sound.credit, onProgress)
+}
+
+/**
+ * Sound wave: insert an offline pack sound as a native audio
+ * element — the same bundled file the animation SFX player uses,
+ * landing on the canvas so it can autoplay in preview/present and
+ * ride video export (the per-animation sfxId triggers do not).
+ */
+export async function addSfxToCanvas(id: string): Promise<void> {
+  const { sfxUrl, sfxById } = await import('@/lib/assets/sfx-pack')
+  const def = sfxById(id)
+  if (!def) return
+  const blob = await fetch(sfxUrl(id)).then((r) => {
+    if (!r.ok) throw new Error(`Could not load the sound (${r.status}).`)
+    return r.blob()
+  })
+  await addAudioBlob(blob, `${def.label}.wav`, {
+    provider: 'Canvix',
+    author: 'Canvix sound pack',
+    license: 'CC0 (synthesized for Canvix)',
+    url: 'https://canvix.app',
+  })
+}
+
+/**
+ * Sound wave: persist a voiceover recording (MediaRecorder blob
+ * from the Audio panel) through the shared audio insert path.
+ * Carries the "recorded by the author" credit block.
+ */
+export async function addVoiceoverRecording(blob: Blob): Promise<void> {
+  const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('webm') ? 'webm' : 'audio'
+  await addAudioBlob(blob, `voiceover-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.${ext}`, {
+    provider: 'Canvix',
+    author: 'Recorded in the editor',
+    license: 'Yours — recorded locally, stored in your media library',
+    url: 'https://canvix.app',
+  })
+}
+
 /** Upload a video file, capture its poster frame, and add it to the canvas. */
 export async function addVideoFromFile(
   file: File,
@@ -466,5 +634,167 @@ export async function addVideoFromLibrary(id: string, name: string): Promise<voi
       width: w,
       height: h,
     })
+  )
+}
+
+// ── v0.15 (R6): stock videos ─────────────────────────────────
+
+/**
+ * Download a stock-video rendition in the BROWSER (both provider
+ * CDNs answer Access-Control-Allow-Origin: * on GET — verified
+ * empirically, see src/lib/stock-video.ts) and ride the existing
+ * upload → probe → element path, so quota, sha256 dedupe, the
+ * 32 MB cap, poster capture and the R3 export semantics all apply
+ * unchanged. The rendition list is a LADDER: when the media store
+ * rejects the primary (size cap 413, quota) or a download fails,
+ * the next smaller rendition is tried; the FIRST error is rethrown
+ * once every tier fails. The sanitized credit block is stored
+ * durably on the element (toast + properties bar surface it).
+ */
+export async function addStockVideo(
+  stock: {
+    id: string
+    mp4: string
+    alternates: string[]
+    width: number
+    height: number
+    credit: { provider: string; author: string; license: string; url: string }
+  },
+  onProgress?: (ratio: number) => void,
+): Promise<void> {
+  const { uploadMediaFile, mediaSrc } = await import('@/lib/media/media-client')
+  const { probeVideoFile } = await import('@/lib/media/decode')
+  const { createVideoElement } = await import('@/lib/types')
+
+  let firstError: unknown = null
+  for (const url of [stock.mp4, ...stock.alternates]) {
+    try {
+      const blob = await fetch(url).then((r) => {
+        if (!r.ok) throw new Error(`Download failed (${r.status}).`)
+        return r.blob()
+      })
+      const file = new File([blob], `${stock.id}.mp4`, { type: blob.type || 'video/mp4' })
+      const [handle, probe] = await Promise.all([uploadMediaFile(file, onProgress), probeVideoFile(file)])
+
+      const store = useEditorStore.getState()
+      const naturalW = probe.naturalWidth || stock.width || 480
+      const naturalH = probe.naturalHeight || stock.height || Math.round(naturalW * 0.5625)
+      const maxW = store.width * 0.7
+      const w = Math.round(Math.min(maxW, Math.max(200, naturalW)))
+      const h = Math.round((w * naturalH) / naturalW)
+      const pos = placement(w, h, store.pages[store.currentPage].elements.length)
+      store.addElement(
+        createVideoElement(mediaSrc(handle.id), probe.poster, probe.duration, naturalW, naturalH, {
+          ...pos,
+          width: w,
+          height: h,
+          credit: stock.credit,
+        })
+      )
+      return
+    } catch (err) {
+      firstError ??= err
+    }
+  }
+  throw firstError instanceof Error ? firstError : new Error('Could not add the stock video.')
+}
+
+/** v0.16.4 (A4): insert a stock PHOTO from the Photos panel's search
+ *  (Pexels/Pixabay). The addStockVideo pattern one class over: download
+ *  the preferred rendition in the browser (provider CDNs are CORS-open),
+ *  ride the existing chunked media store (quota, sha256 dedupe, size cap
+ *  all apply), probe the REAL dimensions from the bytes, and store the
+ *  durable credit on the element. The alternates ladder retries smaller
+ *  renditions when the store's cap rejects the primary. */
+export async function addStockPhoto(
+  stock: {
+    id: string
+    download: string
+    alternates: string[]
+    width: number
+    height: number
+    credit: { provider: string; author: string; license: string; url: string }
+  },
+  onProgress?: (ratio: number) => void,
+): Promise<void> {
+  const { uploadMediaFile, mediaSrc } = await import('@/lib/media/media-client')
+  const { createImageElement } = await import('@/lib/types')
+
+  let firstError: unknown = null
+  for (const url of [stock.download, ...stock.alternates]) {
+    try {
+      const blob = await fetch(url).then((r) => {
+        if (!r.ok) throw new Error(`Download failed (${r.status}).`)
+        return r.blob()
+      })
+      // real dimensions from the actual bytes — provider metadata is a
+      // hint, the blob is the truth (createImageBitmap, with a metadata
+      // fallback for engines without it)
+      let naturalW = stock.width || 1200
+      let naturalH = stock.height || 800
+      try {
+        const bmp = await createImageBitmap(blob)
+        naturalW = bmp.width || naturalW
+        naturalH = bmp.height || naturalH
+        bmp.close()
+      } catch {
+        /* keep the metadata dims */
+      }
+      const file = new File([blob], `${stock.id}.jpg`, { type: blob.type || 'image/jpeg' })
+      const handle = await uploadMediaFile(file, onProgress)
+
+      const store = useEditorStore.getState()
+      const maxW = store.width * 0.7
+      const maxH = store.height * 0.7
+      const scale = Math.min(maxW / naturalW, maxH / naturalH, 1)
+      const w = Math.round(naturalW * scale)
+      const h = Math.round(naturalH * scale)
+      const pos = placement(w, h, store.pages[store.currentPage].elements.length)
+      store.addElement(
+        createImageElement(mediaSrc(handle.id), naturalW, naturalH, {
+          ...pos,
+          width: w,
+          height: h,
+          credit: stock.credit,
+        })
+      )
+      return
+    } catch (err) {
+      firstError ??= err
+    }
+  }
+  throw firstError instanceof Error ? firstError : new Error('Could not add the stock photo.')
+}
+
+/** v0.19 (Wave 4): insert an AI-GENERATED video (the /api/ai/video
+ *  proxy URL). Same pipeline as stock video: download the bytes in the
+ *  browser, ride the chunked media store (quota, dedupe, size cap),
+ *  probe the real dimensions + first-frame poster, place it. No credit
+ *  block — the element is the user's own generation. */
+export async function addGeneratedVideo(url: string, onProgress?: (ratio: number) => void): Promise<void> {
+  const { uploadMediaFile, mediaSrc } = await import('@/lib/media/media-client')
+  const { probeVideoFile } = await import('@/lib/media/decode')
+  const { createVideoElement } = await import('@/lib/types')
+
+  const blob = await fetch(url).then((r) => {
+    if (!r.ok) throw new Error(`Download failed (${r.status}).`)
+    return r.blob()
+  })
+  const file = new File([blob], `ai-video-${Date.now()}.mp4`, { type: blob.type || 'video/mp4' })
+  const [handle, probe] = await Promise.all([uploadMediaFile(file, onProgress), probeVideoFile(file)])
+
+  const store = useEditorStore.getState()
+  const naturalW = probe.naturalWidth || 1024
+  const naturalH = probe.naturalHeight || 576
+  const maxW = store.width * 0.7
+  const w = Math.round(Math.min(maxW, Math.max(200, naturalW)))
+  const h = Math.round((w * naturalH) / naturalW)
+  const pos = placement(w, h, store.pages[store.currentPage].elements.length)
+  store.addElement(
+    createVideoElement(mediaSrc(handle.id), probe.poster, probe.duration, naturalW, naturalH, {
+      ...pos,
+      width: w,
+      height: h,
+    }),
   )
 }
